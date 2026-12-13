@@ -12,6 +12,7 @@ msgbuff
 region_based_tuner
 scheduler
 histogram
+rail_stats
 histogram_binner
 dlopen_c_test
 param

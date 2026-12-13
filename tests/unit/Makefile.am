@@ -26,6 +26,7 @@ noinst_PROGRAMS = \
 	topo \
 	histogram_binner \
 	histogram \
+	rail_stats \
 	dlopen_c_test \
 	param \
 	platform_manager \
@@ -70,6 +71,7 @@ topo_SOURCES = $(base_sources) topo.cpp
 aws_platform_mapper_SOURCES = $(base_sources) aws_platform_mapper.cpp
 histogram_binner_SOURCES = $(base_sources) histogram_binner.cpp
 histogram_SOURCES = $(base_sources) histogram.cpp
+rail_stats_SOURCES = $(base_sources) rail_stats.cpp
 dlopen_c_test_SOURCES = $(base_sources) dlopen_c_test.c
 param_SOURCES = $(base_sources) param.cpp
 platform_manager_SOURCES = $(base_sources) platform_manager.cpp

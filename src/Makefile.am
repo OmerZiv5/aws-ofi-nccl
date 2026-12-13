@@ -35,7 +35,8 @@ sources = \
 	nccl_ofi_param.cpp \
 	nccl_ofi_platform.cpp \
 	tracepoint.cpp \
-	stats/histogram.cpp
+	stats/histogram.cpp \
+	stats/rail_stats.cpp
 
 if WANT_PLATFORM_AWS
 sources += platform-aws.cpp
