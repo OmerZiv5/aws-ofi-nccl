@@ -1231,6 +1231,10 @@ int nccl_net_ofi_rdma_context::handle_cq_entry(nccl_net_ofi_ep_t &ep,
 		return -EINVAL;
 	}
 
+	/* Send-side payload (if any) left this rail's queue: count it before the
+	 * handler, which may free the request. */
+	this->stats_complete();
+
 	/**
 	 * Types of completions:
 	 * 1. SEND: connect, connect response, or control message
@@ -1323,6 +1327,9 @@ int nccl_net_ofi_rdma_context::handle_error_entry([[maybe_unused]] nccl_net_ofi_
 
 	req = this->get_req(rail_id);
 	assert(req);
+
+	/* The failed operation is no longer inflight on this rail */
+	this->stats_complete();
 
 	PlatformManager::get_global().get_platform().log_cq_error(req, cq, err_entry,
 								  nccl_net_ofi_req_str(req));
@@ -2392,6 +2399,8 @@ int rdma_send_req::post_eager(nccl_net_ofi_rdma_send_comm *s_comm,
 		NCCL_OFI_WARN("fi_sendmsg (eager) failed; RC: %zd, Error: %s",
 			      rc, fi_strerror(-rc));
 	} else if (rc == 0) {
+		this->ctx[rail_id].stats_post(this->dev_id, rail_id, RAIL_STATS_DATA,
+					      NCCL_OFI_EAGER_HEADER_SIZE + xfer_info->msg_size);
 		NCCL_OFI_TRACE_EAGER_SEND_START(this->dev_id, rail_id, xfer_info->msg_size,
 						this->comm, this->msg_seq_num, this);
 	}
@@ -2454,6 +2463,8 @@ int rdma_send_req::post()
 				      this->no_target_completion ? "fi_write" : "fi_writedata",
 				      ret, fi_strerror(-ret));
 		} else if (ret == 0) {
+			this->ctx[rail_id].stats_post(this->dev_id, rail_id, RAIL_STATS_DATA,
+						      xfer_info->msg_size);
 			NCCL_OFI_TRACE_SEND_WRITE_SEG_START(this->dev_id, rail_id, xfer_info->msg_size,
 							    this->comm, this->msg_seq_num, this);
 		}
@@ -2502,6 +2513,8 @@ int rdma_rma_op_req::post()
 				      rc, fi_strerror(-rc));
 		}
 		if (rc == 0) {
+			this->ctx[rail_id].stats_post(this->dev_id, rail_id, RAIL_STATS_DATA,
+						      this->buff_len);
 			this->xferred_rail_id++;
 		}
 		return rc;
@@ -2595,6 +2608,7 @@ int rdma_recv_req::post()
 	ssize_t rc = fi_writemsg(comm_rail->local_ep, &msg, inject ? FI_INJECT : 0);
 
 	if (rc == 0) {
+		this->ctx[rail_id].stats_post(this->dev_id, rail_id, RAIL_STATS_CTRL, ctrl_msg_len);
 		NCCL_OFI_TRACE_WRITE_CTRL_START(this->dev_id, rail_id, this->comm, this, this->msg_seq_num);
 	}
 
@@ -2713,8 +2727,13 @@ int rdma_send_close_req::post()
 
 	this->state = NCCL_OFI_RDMA_REQ_PENDING;
 
-	return send_ctrl_post(r_comm, this->ctrl_fl_elem, rail_id,
-			      sizeof(nccl_net_ofi_rdma_close_msg_t), this);
+	ssize_t rc = send_ctrl_post(r_comm, this->ctrl_fl_elem, rail_id,
+				    sizeof(nccl_net_ofi_rdma_close_msg_t), this);
+	if (rc == 0) {
+		this->ctx[rail_id].stats_post(this->dev_id, rail_id, RAIL_STATS_CTRL,
+					      sizeof(nccl_net_ofi_rdma_close_msg_t));
+	}
+	return rc;
 }
 
 int rdma_eager_copy_req::post()
@@ -7044,6 +7063,16 @@ nccl_net_ofi_rdma_device_t::nccl_net_ofi_rdma_device_t(nccl_net_ofi_plugin_t *pl
 		throw std::runtime_error("RDMA device constructor: device rail array creation failed");
 	}
 
+	/* Name the rail statistics slots after the EFA device of each rail */
+	for (size_t i = 0; i < length; i++) {
+		struct fi_info *rail_info = this->device_rails[i].info;
+		const char *nic_name = (rail_info->nic && rail_info->nic->device_attr &&
+					rail_info->nic->device_attr->name) ?
+				       rail_info->nic->device_attr->name :
+				       rail_info->domain_attr->name;
+		rail_stats_global().register_rail(device_id, static_cast<uint16_t>(i), nic_name);
+	}
+
 	/* The fabrics are created lazily on first use; see create_domain(). */
 
 	/* Verify support for eager messages */
@@ -7203,6 +7232,8 @@ static void requery_selected_fabric_for_inject(const char *provider_filter,
 
 nccl_net_ofi_rdma_plugin_t::~nccl_net_ofi_rdma_plugin_t()
 {
+	rail_stats_stop();
+
 	if (r_comm_cleanup_list != nullptr) {
 		delete r_comm_cleanup_list;
 		r_comm_cleanup_list = nullptr;
@@ -7221,6 +7252,16 @@ int nccl_net_ofi_rdma_plugin_t::complete_init()
 {
 	nccl_ofi_topo_data_iterator_t data_iter;
 	int ret;
+
+	/* Enable rail statistics before any device or traffic exists */
+	if (!ofi_nccl_rail_stats_file().empty()) {
+		try {
+			rail_stats_start(ofi_nccl_rail_stats_file(),
+					 ofi_nccl_rail_stats_period_us());
+		} catch (const std::exception &e) {
+			NCCL_OFI_WARN("Rail statistics disabled: %s", e.what());
+		}
+	}
 
 	if (this->topo->max_group_size > 1) {
 		ret = write_topo_file(this->topo);

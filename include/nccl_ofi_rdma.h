@@ -26,6 +26,7 @@
 #include "nccl_ofi_topo.h"
 #include "nccl_ofi_ofiutils.h"
 #include "ofi/resource_wrapper.h"
+#include "stats/rail_stats.h"
 #if HAVE_NVTX_TRACING
 #include <nvtx3/nvToolsExt.h>
 #endif
@@ -421,6 +422,51 @@ public:
 			       struct fi_cq_err_entry *err_entry,
 			       uint16_t rail_id) REQUIRES(ep.ep_lock) override;
 	nccl_net_ofi_rdma_req *get_req(uint16_t rail_id);
+
+	/*
+	 * Rail inflight byte statistics (see stats/rail_stats.h).
+	 *
+	 * Invariant: the context holds the counter slot and byte count of the
+	 * one send-side payload currently posted through it, or stats_slot is
+	 * NULL.  stats_post() is called only after the libfabric post
+	 * returned 0 (a failed or -FI_EAGAIN post never counts, so retries
+	 * cannot double count).  stats_complete() runs once from the CQ
+	 * success path and once from the CQ error path and clears the
+	 * context, so each posted byte is completed at most once, with
+	 * exactly the amount that was added.  Both are called with the
+	 * endpoint lock held, like every other access to the request.
+	 * Requests dropped without a CQ entry (endpoint abort) leave their
+	 * bytes counted as inflight.
+	 */
+	void stats_post(int dev_id, uint16_t rail_id, rail_stats_class cls, size_t bytes)
+	{
+		if (OFI_LIKELY(!rail_stats_enabled)) {
+			return;
+		}
+		rail_stats_slot *slot = rail_stats_global().slot(dev_id, rail_id);
+		if (slot == nullptr) {
+			return;
+		}
+		assert(stats_slot == nullptr);
+		stats_slot = slot;
+		stats_cls = cls;
+		stats_bytes = bytes;
+		slot->post(cls, bytes);
+	}
+
+	void stats_complete()
+	{
+		if (OFI_LIKELY(stats_slot == nullptr)) {
+			return;
+		}
+		stats_slot->complete(stats_cls, stats_bytes);
+		stats_slot = nullptr;
+	}
+
+private:
+	rail_stats_slot *stats_slot = nullptr;
+	size_t stats_bytes = 0;
+	rail_stats_class stats_cls = RAIL_STATS_DATA;
 };
 
 /* needed to make cpp_container_of() happy */
