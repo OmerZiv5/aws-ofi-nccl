@@ -5,6 +5,7 @@
 #include "config.h"
 
 #include <stdint.h>
+#include <vector>
 
 #include <nccl/err.h>
 #include <nccl/net.h>
@@ -308,6 +309,190 @@ static inline int test_threshold_scheduler()
 	return 0;
 }
 
+/* ---- inflight scheduler ---- */
+
+#define CHECK(cond)                                                                   \
+	do {                                                                          \
+		if (!(cond)) {                                                        \
+			NCCL_OFI_WARN("%s:%d: check failed: %s", __FILE__, __LINE__,  \
+				      #cond);                                         \
+			return 1;                                                     \
+		}                                                                     \
+	} while (0)
+
+struct fake_rails {
+	rail_stats_slot slot[2];
+	std::vector<rail_stats_slot *> ptrs() { return {&slot[0], &slot[1]}; }
+	/* bytes posted per rail, per class */
+	uint64_t sent[2][2] = {};
+};
+
+/* Schedule one single-rail message, count it as posted and (optionally) completed */
+static int send_msg(nccl_net_ofi_scheduler *s, fake_rails &f, rail_stats_class cls, size_t size,
+		    bool complete = true)
+{
+	nccl_net_ofi_schedule_t *sch = s->get_schedule(size, 2);
+	if (!sch || sch->num_xfer_infos != 1) {
+		return -1;
+	}
+	int rail = sch->rail_xfer_infos[0].rail_id;
+	s->release_schedule(sch);
+	f.slot[rail].post(cls, size);
+	if (complete) {
+		f.slot[rail].complete(cls, size);
+	}
+	f.sent[rail][cls] += size;
+	return rail;
+}
+
+static bool within_1pct(uint64_t a, uint64_t b)
+{
+	uint64_t hi = a > b ? a : b, lo = a > b ? b : a;
+	return (hi - lo) * 100 <= hi;
+}
+
+static int test_inflight_scheduler()
+{
+	ofi_nccl_min_stripe_size.set(128 * 1024);
+
+	/* (a) lower inflight rail wins, even if it has posted more in total */
+	{
+		fake_rails f;
+		nccl_net_ofi_inflight_scheduler s(2, f.ptrs());
+		f.slot[0].post(RAIL_STATS_DATA, 1000);
+		f.slot[0].complete(RAIL_STATS_DATA, 1000);
+		f.slot[0].post(RAIL_STATS_CTRL, 64); /* rail 0: inflight 64 */
+		f.slot[1].post(RAIL_STATS_DATA, 100); /* rail 1: inflight 100 */
+		CHECK(send_msg(&s, f, RAIL_STATS_DATA, 16, false) == 0);
+		f.slot[0].post(RAIL_STATS_DATA, 100); /* rail 0: inflight 180 */
+		CHECK(send_msg(&s, f, RAIL_STATS_DATA, 16, false) == 1);
+	}
+
+	/* (b) equal inflight: fewer cumulative posted bytes wins */
+	{
+		fake_rails f;
+		nccl_net_ofi_inflight_scheduler s(2, f.ptrs());
+		f.slot[0].post(RAIL_STATS_DATA, 500);
+		f.slot[0].complete(RAIL_STATS_DATA, 500);
+		f.slot[1].post(RAIL_STATS_CTRL, 64);
+		f.slot[1].complete(RAIL_STATS_CTRL, 64);
+		CHECK(send_msg(&s, f, RAIL_STATS_DATA, 16) == 1);
+		f.slot[1].post(RAIL_STATS_DATA, 1000);
+		f.slot[1].complete(RAIL_STATS_DATA, 1000);
+		CHECK(send_msg(&s, f, RAIL_STATS_DATA, 16) == 0);
+	}
+
+	/* (c) full tie: round robin */
+	{
+		fake_rails f;
+		nccl_net_ofi_inflight_scheduler s(2, f.ptrs());
+		nccl_net_ofi_schedule_t *sch;
+		for (int i = 0; i < 6; i++) {
+			sch = s.get_schedule(16, 2);
+			CHECK(sch && sch->rail_xfer_infos[0].rail_id == i % 2);
+			s.release_schedule(sch);
+		}
+	}
+
+	/* (d1) pattern C(64),D(16) x1000 on separate ctrl and data schedulers */
+	{
+		fake_rails f;
+		nccl_net_ofi_inflight_scheduler cs(2, f.ptrs()), ds(2, f.ptrs());
+		for (int i = 0; i < 1000; i++) {
+			CHECK(send_msg(&cs, f, RAIL_STATS_CTRL, 64) >= 0);
+			CHECK(send_msg(&ds, f, RAIL_STATS_DATA, 16) >= 0);
+		}
+		CHECK(within_1pct(f.sent[0][RAIL_STATS_CTRL], f.sent[1][RAIL_STATS_CTRL]));
+		CHECK(within_1pct(f.sent[0][RAIL_STATS_DATA], f.sent[1][RAIL_STATS_DATA]));
+		CHECK(f.sent[0][0] + f.sent[0][1] > 0 && f.sent[1][0] + f.sent[1][1] > 0);
+		CHECK(within_1pct(f.sent[0][0] + f.sent[0][1], f.sent[1][0] + f.sent[1][1]));
+	}
+
+	/* (d2) per-op pattern C,C,D(16),D(0), as in all_reduce with split mask 0x7 */
+	{
+		fake_rails f;
+		nccl_net_ofi_inflight_scheduler cs(2, f.ptrs()), ds(2, f.ptrs());
+		uint64_t payload[2] = {};
+		for (int i = 0; i < 1000; i++) {
+			CHECK(send_msg(&cs, f, RAIL_STATS_CTRL, 64) >= 0);
+			CHECK(send_msg(&cs, f, RAIL_STATS_CTRL, 64) >= 0);
+			int r = send_msg(&ds, f, RAIL_STATS_DATA, 16);
+			CHECK(r >= 0);
+			payload[r] += 16;
+			CHECK(send_msg(&ds, f, RAIL_STATS_DATA, 0) >= 0);
+		}
+		uint64_t d = payload[0] > payload[1] ? payload[0] - payload[1] : payload[1] - payload[0];
+		CHECK(d <= 16);
+	}
+
+	/* (d3) sendrecv-like C(64),D(size) for sizes 1..64 */
+	{
+		fake_rails f;
+		nccl_net_ofi_inflight_scheduler cs(2, f.ptrs()), ds(2, f.ptrs());
+		for (int rep = 0; rep < 20; rep++) {
+			for (size_t sz = 1; sz <= 64; sz++) {
+				CHECK(send_msg(&cs, f, RAIL_STATS_CTRL, 64) >= 0);
+				CHECK(send_msg(&ds, f, RAIL_STATS_DATA, sz) >= 0);
+			}
+		}
+		CHECK(within_1pct(f.sent[0][0] + f.sent[0][1], f.sent[1][0] + f.sent[1][1]));
+		CHECK(within_1pct(f.sent[0][RAIL_STATS_DATA], f.sent[1][RAIL_STATS_DATA]));
+	}
+
+	/* (d4) grouped ctrl (128 B) does not disturb data placement */
+	{
+		fake_rails f;
+		nccl_net_ofi_inflight_scheduler cs(2, f.ptrs()), ds(2, f.ptrs());
+		for (int i = 0; i < 1000; i++) {
+			CHECK(send_msg(&cs, f, RAIL_STATS_CTRL, 128) >= 0);
+			CHECK(send_msg(&ds, f, RAIL_STATS_DATA, 16) >= 0);
+		}
+		CHECK(within_1pct(f.sent[0][0] + f.sent[0][1], f.sent[1][0] + f.sent[1][1]));
+		CHECK(within_1pct(f.sent[0][RAIL_STATS_DATA], f.sent[1][RAIL_STATS_DATA]));
+	}
+
+	/* (e) large message: two aligned stripes covering the message, first on the less loaded rail */
+	for (int loaded = 0; loaded < 2; loaded++) {
+		fake_rails f;
+		nccl_net_ofi_inflight_scheduler s(2, f.ptrs());
+		f.slot[loaded].post(RAIL_STATS_DATA, 4096); /* inflight on one rail */
+		size_t size = 1000001;
+		nccl_net_ofi_schedule_t *sch = s.get_schedule(size, 2);
+		CHECK(sch && sch->num_xfer_infos == 2);
+		CHECK(sch->rail_xfer_infos[0].rail_id == 1 - loaded);
+		CHECK(sch->rail_xfer_infos[1].rail_id == loaded);
+		CHECK(sch->rail_xfer_infos[0].offset == 0);
+		CHECK(sch->rail_xfer_infos[0].msg_size % 128 == 0);
+		CHECK(sch->rail_xfer_infos[1].offset == sch->rail_xfer_infos[0].msg_size);
+		CHECK(sch->rail_xfer_infos[0].msg_size + sch->rail_xfer_infos[1].msg_size == size);
+		s.release_schedule(sch);
+	}
+
+	/* (f) zero-byte messages do not change the round-robin state */
+	{
+		fake_rails f;
+		nccl_net_ofi_inflight_scheduler s(2, f.ptrs());
+		for (int i = 0; i < 5; i++) {
+			nccl_net_ofi_schedule_t *sch = s.get_schedule(0, 2);
+			CHECK(sch && sch->num_xfer_infos == 1 && sch->rail_xfer_infos[0].msg_size == 0);
+			s.release_schedule(sch);
+		}
+		CHECK(s.rr_counter == 0);
+	}
+
+	/* (g) null slot: round robin */
+	{
+		nccl_net_ofi_inflight_scheduler s(2, {nullptr, nullptr});
+		for (int i = 0; i < 6; i++) {
+			nccl_net_ofi_schedule_t *sch = s.get_schedule(16, 2);
+			CHECK(sch && sch->rail_xfer_infos[0].rail_id == i % 2);
+			s.release_schedule(sch);
+		}
+	}
+
+	return 0;
+}
+
 int main(int argc, char *argv[])
 {
 	int ret = 0;
@@ -315,6 +500,9 @@ int main(int argc, char *argv[])
 	unit_test_init();
 
 	ret = test_threshold_scheduler();
+	if (!ret) {
+		ret = test_inflight_scheduler();
+	}
 
 	/** Success!? **/
 	return ret;

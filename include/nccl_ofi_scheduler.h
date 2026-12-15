@@ -7,8 +7,10 @@
 
 #include <stdint.h>
 #include <pthread.h>
+#include <vector>
 
 #include "nccl_ofi_freelist.h"
+#include "stats/rail_stats.h"
 
 /*
  * @brief	Transfer information for a rail.
@@ -137,6 +139,67 @@ public:
 	 * @return	The adjusted number of stripes
 	 */
 	inline int get_num_stripes(size_t size, int num_rails);
+};
+
+/*
+ * @brief 	The inflight-bytes scheduler
+ *
+ * Assigns each message to the rail with the fewest inflight bytes, where
+ * inflight = bytes posted - bytes completed on that rail, summed over control
+ * and data traffic (rail_stats_slot).  The counters are shared by all
+ * schedulers of a device, so every scheduler sees the total rail load.
+ *
+ * Messages of at most `min_stripe_size' bytes go to one rail, chosen by:
+ *  1. fewest inflight bytes,
+ *  2. fewest cumulative posted bytes (small messages complete fast, so the
+ *     inflight bytes are mostly equal),
+ *  3. a per-scheduler round-robin counter.
+ * Zero-byte messages follow the same rules but never advance the round-robin
+ * counter.  There is deliberately no shared small-message round-robin counter:
+ * it aliased with fixed message patterns and put all control messages on one
+ * rail and all data on the other.
+ *
+ * Larger messages are striped like the threshold scheduler (same stripe
+ * count, 128 B alignment and offsets); the first stripe goes to the rail
+ * chosen by the rules above and the others follow in rail order.
+ *
+ * If a slot pointer is NULL the scheduler falls back to pure round robin.
+ */
+class nccl_net_ofi_inflight_scheduler : public nccl_net_ofi_scheduler {
+public:
+	/*
+	 * @brief	Construct inflight scheduler
+	 *
+	 * @param	num_rails
+	 *		Number of rails (at most rail_stats_registry::MAX_RAILS)
+	 * @param	slots_arg
+	 *		Counter slot of each rail (entries may be NULL).
+	 *		The slots must outlive the scheduler.
+	 */
+	nccl_net_ofi_inflight_scheduler(int num_rails,
+					const std::vector<rail_stats_slot *> &slots_arg);
+
+	/*
+	 * @brief	Create schedule for a message
+	 *
+	 *		The caller must ensure serialized access.  The counters
+	 *		are atomics and may be updated concurrently.
+	 *
+	 * @return	schedule, on success
+	 *		NULL, on others
+	 */
+	nccl_net_ofi_schedule_t *get_schedule(size_t size, int num_rails) override;
+
+	/* Counter slot of each rail; entries may be NULL */
+	std::vector<rail_stats_slot *> slots;
+	/* Tie-break of last resort */
+	unsigned int rr_counter;
+	/* Minimum size of the message in bytes before message is multiplexed */
+	size_t min_stripe_size;
+
+private:
+	/* First rail to use; see the class comment */
+	int pick_rail(int num_rails, size_t size, int num_stripes);
 };
 
 #endif // End NCCL_OFI_SCHEDULER_H_

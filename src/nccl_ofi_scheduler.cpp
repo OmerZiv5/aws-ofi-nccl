@@ -44,11 +44,10 @@ static inline size_t sizeof_schedule(int num_rails)
  * @return	Returns the adjusted number of stripes.
  *
  */
-inline int nccl_net_ofi_threshold_scheduler::get_num_stripes(size_t size, int num_rails)
+static inline int calc_num_stripes(size_t size, int num_rails, size_t min_stripe_size)
 {
 	/* Number of stripes is at least 1 for zero-sized messages and at most equal to num of rails */
-	int num_stripes = (int)std::max(1UL, std::min(NCCL_OFI_DIV_CEIL(size,
-									this->min_stripe_size),
+	int num_stripes = (int)std::max(1UL, std::min(NCCL_OFI_DIV_CEIL(size, min_stripe_size),
 						      static_cast<long unsigned>(num_rails)));
 
 	/* Start the loop from num_stripes and skip 1, as num_rails % 1 is always true.
@@ -61,6 +60,11 @@ inline int nccl_net_ofi_threshold_scheduler::get_num_stripes(size_t size, int nu
 		}
 	}
 	return num_stripes;
+}
+
+inline int nccl_net_ofi_threshold_scheduler::get_num_stripes(size_t size, int num_rails)
+{
+	return calc_num_stripes(size, num_rails, this->min_stripe_size);
 }
 
 /*
@@ -205,4 +209,113 @@ nccl_net_ofi_threshold_scheduler::nccl_net_ofi_threshold_scheduler(int num_rails
 	  max_small_msg_size(ofi_nccl_sched_max_small_msg_size()),
 	  min_stripe_size(ofi_nccl_min_stripe_size())
 {
+}
+
+nccl_net_ofi_inflight_scheduler::nccl_net_ofi_inflight_scheduler(
+	int num_rails, const std::vector<rail_stats_slot *> &slots_arg)
+	: nccl_net_ofi_scheduler(num_rails),
+	  slots(slots_arg),
+	  rr_counter(0),
+	  min_stripe_size(ofi_nccl_min_stripe_size())
+{
+	slots.resize(num_rails, nullptr);
+}
+
+/*
+ * Pick the first rail of a message that is split into `num_stripes' stripes.
+ * See the class comment for the rules.  A zero-byte message may use the
+ * round-robin position to break a full tie but never advances it.
+ */
+int nccl_net_ofi_inflight_scheduler::pick_rail(int num_rails, size_t size, int num_stripes)
+{
+	uint64_t inflight[rail_stats_registry::MAX_RAILS];
+	uint64_t posted[rail_stats_registry::MAX_RAILS];
+	bool have_counters = static_cast<size_t>(num_rails) <= rail_stats_registry::MAX_RAILS;
+
+	for (int r = 0; have_counters && r < num_rails; r++) {
+		const rail_stats_slot *slot = this->slots[r];
+		if (slot == nullptr) {
+			have_counters = false;
+			break;
+		}
+		/* Read completed before posted: a completion is counted after its
+		 * post, so posted >= completed for the values read.  The clamp
+		 * covers anything else, e.g. several slots on one rail. */
+		uint64_t completed =
+			slot->completed[RAIL_STATS_CTRL].load(std::memory_order_acquire) +
+			slot->completed[RAIL_STATS_DATA].load(std::memory_order_acquire);
+		posted[r] = slot->posted[RAIL_STATS_CTRL].load(std::memory_order_relaxed) +
+			    slot->posted[RAIL_STATS_DATA].load(std::memory_order_relaxed);
+		inflight[r] = posted[r] > completed ? posted[r] - completed : 0;
+	}
+
+	const int rr_start = static_cast<int>(this->rr_counter % num_rails);
+	int best = rr_start;
+	bool full_tie = true;
+
+	if (have_counters) {
+		/* Scan from the round-robin position so a full tie resolves to it */
+		for (int i = 1; i < num_rails; i++) {
+			int r = (rr_start + i) % num_rails;
+			if (inflight[r] != inflight[best] || posted[r] != posted[best]) {
+				full_tie = false;
+			}
+			if (inflight[r] < inflight[best] ||
+			    (inflight[r] == inflight[best] && posted[r] < posted[best])) {
+				best = r;
+			}
+		}
+	}
+
+	/* Round robin decides (and moves on) only without counters or on a full tie */
+	if (size > 0 && (!have_counters || full_tie)) {
+		this->rr_counter = (best + num_stripes) % num_rails;
+	}
+	return best;
+}
+
+nccl_net_ofi_schedule_t *nccl_net_ofi_inflight_scheduler::get_schedule(size_t size, int num_rails)
+{
+	/* Align stripes to LL128 requirement */
+	const size_t align = 128;
+
+	assert(num_rails > 0);
+	assert(static_cast<size_t>(num_rails) <= this->slots.size());
+
+	nccl_ofi_freelist::fl_entry *elem = this->schedule_fl->entry_alloc();
+	if (OFI_UNLIKELY(!elem)) {
+		NCCL_OFI_WARN("Failed to allocate schedule");
+		return NULL;
+	}
+
+	nccl_net_ofi_schedule_t *schedule = (nccl_net_ofi_schedule_t *)elem->ptr;
+	assert(schedule);
+	schedule->elem = elem;
+
+	const int num_stripes = calc_num_stripes(size, num_rails, this->min_stripe_size);
+	assert(num_stripes <= num_rails);
+	int rail_id = this->pick_rail(num_rails, size, num_stripes);
+
+	/* Same stripe layout as the threshold scheduler */
+	const size_t max_stripe_size =
+		NCCL_OFI_DIV_CEIL(NCCL_OFI_DIV_CEIL(size, num_stripes), align) * align;
+	size_t left = size;
+	size_t offset = 0;
+
+	schedule->num_xfer_infos = num_stripes;
+	for (int i = 0; i < num_stripes; ++i) {
+		size_t stripe_size = std::min(left, max_stripe_size);
+
+		schedule->rail_xfer_infos[i].rail_id = rail_id;
+		schedule->rail_xfer_infos[i].offset = offset;
+		schedule->rail_xfer_infos[i].msg_size = stripe_size;
+
+		offset += stripe_size;
+		left -= stripe_size;
+		rail_id = (rail_id + 1) % num_rails;
+	}
+	NCCL_OFI_TRACE(NCCL_NET, "scheduler: inflight size %lu first rail %d stripes %d", size,
+		       static_cast<int>(schedule->rail_xfer_infos[0].rail_id), num_stripes);
+
+	return schedule;
 }
