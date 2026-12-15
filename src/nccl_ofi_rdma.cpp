@@ -562,7 +562,7 @@ static inline int update_send_data_from_remote(nccl_net_ofi_rdma_send_comm *s_co
 	assert(ep != NULL);
 
 	nccl_net_ofi_rdma_device_t *device = ep->rdma_endpoint_get_device();
-	nccl_net_ofi_scheduler &scheduler = ep->scheduler;
+	nccl_net_ofi_scheduler &scheduler = *ep->data_scheduler;
 
 	rdma_send_req *send_data = static_cast<rdma_send_req *>(req);
 	uint16_t slot = req->msg_seq_num % NCCL_OFI_CTRL_MAILBOX_SIZE;
@@ -1661,7 +1661,7 @@ int rdma_send_req::free(bool dec_inflight_reqs)
 	if (this->schedule) {
 		nccl_net_ofi_rdma_ep_t *ep = (nccl_net_ofi_rdma_ep_t *)s_comm->ep.get();
 		assert(ep != NULL);
-		ep->scheduler.release_schedule(this->schedule);
+		ep->data_scheduler->release_schedule(this->schedule);
 		this->schedule = NULL;
 	}
 
@@ -1734,7 +1734,7 @@ int rdma_send_close_req::free(bool dec_inflight_reqs)
 	if (this->ctrl_schedule) {
 		nccl_net_ofi_rdma_ep_t *ep = (nccl_net_ofi_rdma_ep_t *)r_comm->ep.get();
 		assert(ep != NULL);
-		ep->scheduler.release_schedule(this->ctrl_schedule);
+		ep->ctrl_scheduler->release_schedule(this->ctrl_schedule);
 		this->ctrl_schedule = NULL;
 	}
 
@@ -2555,7 +2555,7 @@ int rdma_recv_req::post()
 	 * populated entries (num_recvs * 64 bytes). */
 	nccl_net_ofi_rdma_recv_comm *r_comm = this->get_recv_comm();
 	nccl_net_ofi_rdma_ep_t *ep = (nccl_net_ofi_rdma_ep_t *)r_comm->ep.get();
-	nccl_net_ofi_scheduler &scheduler = ep->scheduler;
+	nccl_net_ofi_scheduler &scheduler = *ep->ctrl_scheduler;
 	uint16_t rail_id;
 	uint16_t slot = this->msg_seq_num % NCCL_OFI_CTRL_MAILBOX_SIZE;
 	size_t ctrl_msg_len = r_comm->ctrl_mailbox[slot].entries[0].num_recvs
@@ -5402,7 +5402,7 @@ static int alloc_rdma_send_req(nccl_net_ofi_rdma_send_comm *s_comm,
 {
 	nccl_net_ofi_rdma_ep_t *ep = (nccl_net_ofi_rdma_ep_t *)s_comm->ep.get();
 	nccl_net_ofi_rdma_device_t *device = ep->rdma_endpoint_get_device();
-	nccl_net_ofi_scheduler &scheduler = ep->scheduler;
+	nccl_net_ofi_scheduler &scheduler = *ep->data_scheduler;
 	*ret_req = NULL;
 
 	/* Allocate NCCL OFI request */
@@ -6751,6 +6751,24 @@ static inline ssize_t rdma_eager_rx_buff_size(nccl_net_ofi_rdma_device_t *device
 static constexpr bool rx_freelist_leak_detection = false;
 
 
+/*
+ * Build a rail scheduler for `num_rails' rails of device `dev_id' as selected by
+ * OFI_NCCL_SCHED_POLICY.  The inflight policy reads the per-rail byte counters
+ * of the device, which both the control and the data scheduler share.
+ */
+static std::unique_ptr<nccl_net_ofi_scheduler> make_rail_scheduler(int num_rails, int dev_id)
+{
+	if (ofi_nccl_sched_policy.get() == SCHED_POLICY::THRESHOLD) {
+		return std::make_unique<nccl_net_ofi_threshold_scheduler>(num_rails);
+	}
+
+	std::vector<rail_stats_slot *> slots;
+	for (int r = 0; r < num_rails; r++) {
+		slots.push_back(rail_stats_global().slot(dev_id, static_cast<uint16_t>(r)));
+	}
+	return std::make_unique<nccl_net_ofi_inflight_scheduler>(num_rails, slots);
+}
+
 nccl_net_ofi_rdma_ep_t::nccl_net_ofi_rdma_ep_t(std::shared_ptr<nccl_net_ofi_rdma_domain_t> domain_arg)
 	: nccl_net_ofi_ep_t(domain_arg),
 	  rx_buff_regmr_ctx(domain_arg.get(), endpoint_mr ? this : nullptr),
@@ -6771,7 +6789,13 @@ nccl_net_ofi_rdma_ep_t::nccl_net_ofi_rdma_ep_t(std::shared_ptr<nccl_net_ofi_rdma
 			  ofi_nccl_rdma_min_posted_control_buffers(), 16, 0,
 			  rdma_fl_req_entry_init, rdma_fl_req_entry_fini,
 			  "Rx Buffer Requests", rx_freelist_leak_detection),
-	  scheduler(domain_arg->num_rails)
+	  /* Control and data messages have separate schedulers so that the
+	   * state of one (e.g. a round-robin position) cannot alias with the
+	   * other.  The control scheduler spans the control rails. */
+	  ctrl_scheduler(make_rail_scheduler(ofi_nccl_rdma_rr_ctrl_msg() ? domain_arg->num_rails : 1,
+					     domain_arg->rdma_domain_get_device()->dev_id)),
+	  data_scheduler(make_rail_scheduler(domain_arg->num_rails,
+					     domain_arg->rdma_domain_get_device()->dev_id))
 {
 	int ret = 0;
 	nccl_net_ofi_rdma_device_t *device = domain_arg->rdma_domain_get_device();

@@ -1877,8 +1877,11 @@ public:
 	 */
 	nccl_ofi_connection_manager *cm = nullptr;
 
-	/* Message scheduler */
-	nccl_net_ofi_threshold_scheduler scheduler;
+	/* Rail schedulers.  Separate objects for control messages (spanning
+	 * the control rails) and for data messages (including eager data).  A
+	 * schedule must be released to the scheduler that created it. */
+	std::unique_ptr<nccl_net_ofi_scheduler> ctrl_scheduler;
+	std::unique_ptr<nccl_net_ofi_scheduler> data_scheduler;
 
 protected:
 	/* Maximum RMA inject size supported by the control endpoint. */

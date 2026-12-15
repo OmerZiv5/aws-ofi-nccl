@@ -176,6 +176,17 @@ OFI_NCCL_PARAM(unsigned long int, min_stripe_size, "MIN_STRIPE_SIZE", (128 * 102
 OFI_NCCL_PARAM(unsigned long int, sched_max_small_msg_size, "SCHED_MAX_SMALL_RR_SIZE", 64);
 
 /*
+ * Rail scheduler of the RDMA endpoint (control and data messages each have
+ * their own scheduler object).
+ *   INFLIGHT:  give each message to the rail with fewer inflight bytes
+ *              (posted - completed, from the per-rail counters).  Uses
+ *              OFI_NCCL_MIN_STRIPE_SIZE but not SCHED_MAX_SMALL_RR_SIZE.
+ *   THRESHOLD: the previous round-robin scheduler, for A/B comparison.
+ */
+OFI_NCCL_PARAM_VALUE_SET(SCHED_POLICY, (INFLIGHT)(THRESHOLD))
+OFI_NCCL_PARAM(SCHED_POLICY, sched_policy, "SCHED_POLICY", SCHED_POLICY::INFLIGHT)
+
+/*
  * Deprecated value to control both eager and control bounce counts.
  */
 OFI_NCCL_PARAM_REMOVED(size_t, rdma_min_posted_bounce_buffers,
