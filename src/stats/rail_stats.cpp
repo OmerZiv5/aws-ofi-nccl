@@ -14,8 +14,6 @@
 
 #include "stats/rail_stats.h"
 
-bool rail_stats_enabled = false;
-
 static std::unique_ptr<rail_stats_sampler> global_sampler;
 static std::mutex global_sampler_mutex;
 
@@ -146,12 +144,10 @@ void rail_stats_start(const std::string &prefix, uint64_t period_us)
 	}
 	global_sampler.reset(new rail_stats_sampler(rail_stats_global(),
 						    rail_stats_file_name(prefix), period_us));
-	rail_stats_enabled = true;
 }
 
 void rail_stats_stop()
 {
 	std::lock_guard<std::mutex> lock(global_sampler_mutex);
-	/* rail_stats_enabled stays true so late completions still balance the counters. */
 	global_sampler.reset();
 }

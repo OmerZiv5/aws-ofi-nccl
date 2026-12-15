@@ -409,13 +409,13 @@ OFI_NCCL_PARAM_VALUE_SET(GDAKI_EFA_HW_COUNTER, (AUTO)(ON)(OFF))
 OFI_NCCL_PARAM(GDAKI_EFA_HW_COUNTER, gdaki_efa_hw_counter, "GDAKI_EFA_HW_COUNTER", GDAKI_EFA_HW_COUNTER::AUTO)
 
 /*
- * Path prefix for per-rail inflight byte statistics.  When set, the RDMA
- * protocol counts posted and completed send-side bytes per rail (control
- * messages and data separately) and a sampler thread appends a CSV row per
+ * Path prefix for per-rail inflight byte statistics.  The RDMA protocol always
+ * counts posted and completed send-side bytes per rail (control messages and
+ * data separately).  When this is set, a sampler thread appends a CSV row per
  * rail every OFI_NCCL_RAIL_STATS_PERIOD_US to
  * <prefix>.<hostname>.<pid>.csv with columns
  * t_ns,dev,rail,ctrl_posted,ctrl_completed,data_posted,data_completed.
- * t_ns is CLOCK_MONOTONIC in nanoseconds.  Empty (default) disables it.
+ * t_ns is CLOCK_MONOTONIC in nanoseconds.  Empty (default) disables the sampler.
  */
 OFI_NCCL_PARAM(std::string, rail_stats_file, "RAIL_STATS_FILE", "");
 

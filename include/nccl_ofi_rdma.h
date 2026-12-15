@@ -424,7 +424,9 @@ public:
 	nccl_net_ofi_rdma_req *get_req(uint16_t rail_id);
 
 	/*
-	 * Rail inflight byte statistics (see stats/rail_stats.h).
+	 * Rail inflight byte statistics (see stats/rail_stats.h).  Always on:
+	 * the inflight-bytes rail scheduler reads these counters.  Only the
+	 * CSV sampler is optional (OFI_NCCL_RAIL_STATS_FILE).
 	 *
 	 * Invariant: the context holds the counter slot and byte count of the
 	 * one send-side payload currently posted through it, or stats_slot is
@@ -440,9 +442,6 @@ public:
 	 */
 	void stats_post(int dev_id, uint16_t rail_id, rail_stats_class cls, size_t bytes)
 	{
-		if (OFI_LIKELY(!rail_stats_enabled)) {
-			return;
-		}
 		rail_stats_slot *slot = rail_stats_global().slot(dev_id, rail_id);
 		if (slot == nullptr) {
 			return;

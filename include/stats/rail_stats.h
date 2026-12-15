@@ -110,13 +110,13 @@ private:
 };
 
 /* Process-wide instance used by the RDMA protocol. */
-extern bool rail_stats_enabled;
 rail_stats_registry &rail_stats_global();
 
 /**
  * @brief Start the global sampler writing to <prefix>.<host>.<pid>.csv.
- *        Idempotent; no-op for an empty prefix.  Sets rail_stats_enabled,
- *        so call it before any traffic.
+ *        Idempotent; no-op for an empty prefix.  The counters themselves are
+ *        always on (the rail scheduler reads them); the sampler only
+ *        writes them out.
  */
 void rail_stats_start(const std::string &prefix, uint64_t period_us);
 /** @brief Stop the global sampler (final sample + flush). Idempotent. */
