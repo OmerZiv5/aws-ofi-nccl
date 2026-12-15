@@ -5,6 +5,7 @@
 #include "config.h"
 
 #include <algorithm>
+#include <atomic>
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
@@ -44,12 +45,12 @@ static inline size_t sizeof_schedule(int num_rails)
  * @return	Returns the adjusted number of stripes.
  *
  */
-inline int nccl_net_ofi_threshold_scheduler::get_num_stripes(size_t size, int num_rails)
+static inline int calc_num_stripes(size_t size, int num_rails, size_t min_stripe_size)
 {
 	/* Number of stripes is at least 1 for zero-sized messages and at most equal to num of rails */
-	int num_stripes = (int)std::max(1UL, std::min(NCCL_OFI_DIV_CEIL(size,
-									this->min_stripe_size),
-						      static_cast<long unsigned>(num_rails)));
+	int num_stripes = (int)std::max(1UL,
+					std::min(NCCL_OFI_DIV_CEIL(size, min_stripe_size),
+						 static_cast<long unsigned>(num_rails)));
 
 	/* Start the loop from num_stripes and skip 1, as num_rails % 1 is always true.
 	 * This avoids the overhead of the mod operation in latency-sensitive cases.
@@ -61,6 +62,11 @@ inline int nccl_net_ofi_threshold_scheduler::get_num_stripes(size_t size, int nu
 		}
 	}
 	return num_stripes;
+}
+
+inline int nccl_net_ofi_threshold_scheduler::get_num_stripes(size_t size, int num_rails)
+{
+	return calc_num_stripes(size, num_rails, this->min_stripe_size);
 }
 
 /*
@@ -205,4 +211,122 @@ nccl_net_ofi_threshold_scheduler::nccl_net_ofi_threshold_scheduler(int num_rails
 	  max_small_msg_size(ofi_nccl_sched_max_small_msg_size()),
 	  min_stripe_size(ofi_nccl_min_stripe_size())
 {
+}
+
+nccl_net_ofi_inflight_scheduler::nccl_net_ofi_inflight_scheduler(
+	int num_rails, int dev_id_arg, nccl_net_ofi_inflight_query_fn_t query_arg)
+    : nccl_net_ofi_scheduler(num_rails), rr_counter(0), min_stripe_size(ofi_nccl_min_stripe_size()),
+      sched_bytes(num_rails, 0), dev_id(dev_id_arg), query(query_arg)
+{
+}
+
+/* Set once the "no inflight data" warning has been printed (once per process) */
+static std::atomic<bool> inflight_unavailable_warned(false);
+
+/*
+ * Pick the first rail of a message that is split into `num_stripes' stripes.
+ * See the class comment for the rules.  The rails are scanned from the
+ * round-robin position, so a full tie resolves to it.
+ */
+int nccl_net_ofi_inflight_scheduler::pick_rail(int num_rails, size_t size, int num_stripes)
+{
+	const int rr_start = static_cast<int>(this->rr_counter % num_rails);
+	int best = rr_start;
+	uint64_t best_bytes = 0, best_count = 0;
+	bool have_data = this->query != nullptr;
+	bool full_tie = true;
+
+	for (int i = 0; have_data && i < num_rails; i++) {
+		const int r = (rr_start + i) % num_rails;
+		uint64_t bytes = 0, count = 0;
+		if (!this->query(this->dev_id, static_cast<uint16_t>(r), &bytes, &count)) {
+			have_data = false;
+			break;
+		}
+		if (i == 0) {
+			best_bytes = bytes;
+			best_count = count;
+			continue;
+		}
+		const uint64_t sched = this->sched_bytes[r];
+		const uint64_t best_sched = this->sched_bytes[best];
+		if (bytes != best_bytes || count != best_count || sched != best_sched) {
+			full_tie = false;
+		}
+		if (bytes < best_bytes ||
+		    (bytes == best_bytes &&
+		     (count < best_count || (count == best_count && sched < best_sched)))) {
+			best = r;
+			best_bytes = bytes;
+			best_count = count;
+		}
+	}
+
+	if (OFI_UNLIKELY(!have_data)) {
+		best = rr_start;
+		if (!inflight_unavailable_warned.load(std::memory_order_relaxed) &&
+		    !inflight_unavailable_warned.exchange(true, std::memory_order_relaxed)) {
+			NCCL_OFI_WARN(
+				"Inflight-bytes scheduler: per-rail inflight data is unavailable "
+				"(device %d), using round robin. Set OFI_PROFILER_PLUGIN to a "
+				"profiler plugin library to enable it.",
+				this->dev_id);
+		}
+	}
+
+	/* Round robin decides (and moves on) only without data or on a full tie */
+	if (size > 0 && (!have_data || full_tie)) {
+		this->rr_counter = (best + num_stripes) % num_rails;
+	}
+	return best;
+}
+
+nccl_net_ofi_schedule_t *nccl_net_ofi_inflight_scheduler::get_schedule(size_t size, int num_rails)
+{
+	/* Align stripes to LL128 requirement */
+	const size_t align = 128;
+
+	assert(num_rails > 0);
+	assert(static_cast<size_t>(num_rails) <= this->sched_bytes.size());
+
+	nccl_ofi_freelist::fl_entry *elem = this->schedule_fl->entry_alloc();
+	if (OFI_UNLIKELY(!elem)) {
+		NCCL_OFI_WARN("Failed to allocate schedule");
+		return NULL;
+	}
+
+	nccl_net_ofi_schedule_t *schedule = (nccl_net_ofi_schedule_t *)elem->ptr;
+	assert(schedule);
+	schedule->elem = elem;
+
+	const int num_stripes = calc_num_stripes(size, num_rails, this->min_stripe_size);
+	assert(num_stripes <= num_rails);
+	int rail_id = this->pick_rail(num_rails, size, num_stripes);
+
+	/* Same stripe layout as the threshold scheduler */
+	const size_t max_stripe_size =
+		NCCL_OFI_DIV_CEIL(NCCL_OFI_DIV_CEIL(size, num_stripes), align) * align;
+	size_t left = size;
+	size_t offset = 0;
+
+	schedule->num_xfer_infos = num_stripes;
+	for (int i = 0; i < num_stripes; ++i) {
+		size_t stripe_size = std::min(left, max_stripe_size);
+
+		schedule->rail_xfer_infos[i].rail_id = rail_id;
+		schedule->rail_xfer_infos[i].offset = offset;
+		schedule->rail_xfer_infos[i].msg_size = stripe_size;
+		this->sched_bytes[rail_id] += stripe_size;
+
+		offset += stripe_size;
+		left -= stripe_size;
+		rail_id = (rail_id + 1) % num_rails;
+	}
+	NCCL_OFI_TRACE(NCCL_NET,
+		       "scheduler: inflight size %zu first rail %d stripes %d",
+		       size,
+		       static_cast<int>(schedule->rail_xfer_infos[0].rail_id),
+		       num_stripes);
+
+	return schedule;
 }
