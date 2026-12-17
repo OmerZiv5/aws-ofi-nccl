@@ -85,7 +85,6 @@ nccl_net_ofi_inflight_requests_scheduler::nccl_net_ofi_inflight_requests_schedul
 	: nccl_net_ofi_scheduler(num_rails),
 	  rr_counter(0),
 	  min_stripe_size(ofi_nccl_min_stripe_size()),
-	  sched_reqs(num_rails, 0),
 	  warned_unavailable(false),
 	  dev_id(dev_id_arg),
 	  query(query_arg)
@@ -95,7 +94,7 @@ nccl_net_ofi_inflight_requests_scheduler::nccl_net_ofi_inflight_requests_schedul
 /*
  * Pick the first rail of a message that is split into `num_stripes' stripes.
  * See the class comment for the rules.  The rails are scanned from the
- * round-robin position, so a full tie resolves to it.
+ * round-robin position, so among tied rails the first one from it wins.
  */
 int nccl_net_ofi_inflight_requests_scheduler::pick_rail(int num_rails, size_t size, int num_stripes)
 {
@@ -103,7 +102,7 @@ int nccl_net_ofi_inflight_requests_scheduler::pick_rail(int num_rails, size_t si
 	int best = rr_start;
 	uint64_t best_count = 0, best_bytes = 0;
 	bool have_data = this->query != nullptr;
-	bool full_tie = true;
+	bool tied = false;
 
 	for (int i = 0; have_data && i < num_rails; i++) {
 		const int r = (rr_start + i) % num_rails;
@@ -117,17 +116,13 @@ int nccl_net_ofi_inflight_requests_scheduler::pick_rail(int num_rails, size_t si
 			best_bytes = bytes;
 			continue;
 		}
-		const uint64_t sched = this->sched_reqs[r];
-		const uint64_t best_sched = this->sched_reqs[best];
-		if (count != best_count || bytes != best_bytes || sched != best_sched) {
-			full_tie = false;
-		}
-		if (count < best_count ||
-		    (count == best_count &&
-		     (bytes < best_bytes || (bytes == best_bytes && sched < best_sched)))) {
+		if (count == best_count && bytes == best_bytes) {
+			tied = true;
+		} else if (count < best_count || (count == best_count && bytes < best_bytes)) {
 			best = r;
 			best_count = count;
 			best_bytes = bytes;
+			tied = false;
 		}
 	}
 
@@ -154,9 +149,9 @@ int nccl_net_ofi_inflight_requests_scheduler::pick_rail(int num_rails, size_t si
 	}
 
 	/* Round robin always moves on without data (including for zero-byte
-	 * messages); with data it moves only on a full tie, never for a
-	 * zero-byte message */
-	if (!have_data || (size > 0 && full_tie)) {
+	 * messages); with data it moves only when the best rail is tied with
+	 * another one, never for a zero-byte message */
+	if (!have_data || (size > 0 && tied)) {
 		this->rr_counter = (best + num_stripes) % num_rails;
 	}
 	return best;
@@ -169,7 +164,6 @@ nccl_net_ofi_schedule_t *nccl_net_ofi_inflight_requests_scheduler::get_schedule(
 	const size_t align = 128;
 
 	assert(num_rails > 0);
-	assert(static_cast<size_t>(num_rails) <= this->sched_reqs.size());
 
 	nccl_ofi_freelist::fl_entry *elem = this->schedule_fl->entry_alloc();
 	if (OFI_UNLIKELY(!elem)) {
@@ -198,27 +192,10 @@ nccl_net_ofi_schedule_t *nccl_net_ofi_inflight_requests_scheduler::get_schedule(
 		schedule->rail_xfer_infos[i].rail_id = rail_id;
 		schedule->rail_xfer_infos[i].offset = offset;
 		schedule->rail_xfer_infos[i].msg_size = stripe_size;
-		/* Each stripe is one request on its rail */
-		this->sched_reqs[rail_id] += 1;
 
 		offset += stripe_size;
 		left -= stripe_size;
 		rail_id = (rail_id + 1) % num_rails;
-	}
-	/*
-	 * Keep sched_reqs bounded: only the differences between rails matter
-	 * for rule 3.  Subtract the minimum (no underflow, every entry is at
-	 * least the minimum) and cap the lead of a rail over the least used
-	 * one at num_rails.  Without the cap a rail that was avoided for a
-	 * long time (e.g. loaded) would take every message on an inflight tie
-	 * until its count caught up with the lifetime count of the others.
-	 * The cap makes that catch-up at most num_rails picks.
-	 */
-	const uint64_t min_reqs =
-		*std::min_element(this->sched_reqs.begin(), this->sched_reqs.begin() + num_rails);
-	for (int r = 0; r < num_rails; r++) {
-		this->sched_reqs[r] =
-			std::min<uint64_t>(this->sched_reqs[r] - min_reqs, num_rails);
 	}
 
 	NCCL_OFI_TRACE(NCCL_NET,

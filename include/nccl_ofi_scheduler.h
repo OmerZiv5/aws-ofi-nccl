@@ -8,8 +8,6 @@
 #include <stdint.h>
 #include <pthread.h>
 
-#include <vector>
-
 #include "nccl_ofi_freelist.h"
 #include "tracing_impl/nccl_ofi_profiling.h"
 
@@ -108,16 +106,16 @@ typedef bool (*nccl_net_ofi_inflight_query_fn_t)(int dev_id,
  * The first rail of a message is chosen by:
  *  1. fewest inflight requests,
  *  2. fewest inflight bytes,
- *  3. fewest requests (stripes) this scheduler has handed to the rail so far,
- *  4. the scheduler's round-robin position.
- * The round-robin position moves only when rule 4 decides (all rails tie) and
- * never for a zero-byte message.  Without inflight data (fallback) it moves
- * for every message, zero-byte messages included.
+ *  3. on a tie of 1 and 2, the first of the tied rails from the scheduler's
+ *     round-robin position.
+ * The round-robin position moves only when rule 3 decides (the best rail is
+ * tied with another) and never for a zero-byte message.  Without inflight
+ * data (fallback) it moves for every message, zero-byte messages included.
  *
  * Messages up to `min_stripe_size' bytes go to one rail.  Larger messages are
  * split into calc_num_stripes() stripes (128 B alignment, offsets in message
  * order); the first stripe goes to the chosen rail and the others
- * follow in rail order.  Each stripe counts as one request for rule 3.
+ * follow in rail order.
  *
  * If the query fails for any rail, that decision falls back to pure round
  * robin and a message is printed once per scheduler: INFO by default, WARN when
@@ -153,14 +151,10 @@ public:
 	 */
 	nccl_net_ofi_schedule_t *get_schedule(size_t size, int num_rails) override;
 
-	/* Round-robin position (rule 4 and the fallback) */
+	/* Round-robin position (rule 3 and the fallback) */
 	unsigned int rr_counter;
 	/* Minimum size of the message in bytes before message is multiplexed */
 	size_t min_stripe_size;
-	/* Requests (stripes) this scheduler has handed to each rail (rule 3),
-	 * relative to the least used rail and capped at num_rails, so only
-	 * the recent difference between rails counts */
-	std::vector<uint64_t> sched_reqs;
 	/* Set once the "no inflight data" message has been printed */
 	bool warned_unavailable;
 
