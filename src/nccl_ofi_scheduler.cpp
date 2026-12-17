@@ -153,8 +153,10 @@ int nccl_net_ofi_inflight_requests_scheduler::pick_rail(int num_rails, size_t si
 		}
 	}
 
-	/* Round robin decides (and moves on) only without data or on a full tie */
-	if (size > 0 && (!have_data || full_tie)) {
+	/* Round robin always moves on without data (including for zero-byte
+	 * messages); with data it moves only on a full tie, never for a
+	 * zero-byte message */
+	if (!have_data || (size > 0 && full_tie)) {
 		this->rr_counter = (best + num_stripes) % num_rails;
 	}
 	return best;

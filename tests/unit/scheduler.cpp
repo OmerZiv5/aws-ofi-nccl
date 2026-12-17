@@ -538,10 +538,10 @@ static int test_inflight_requests_scheduler()
 			bad += first_rail(&n, 16) != i % 2;
 		}
 		int warns_two = warn_count;
-		/* Zero-byte messages leave the round-robin counter unchanged here too */
+		/* Without data a zero-byte message moves round robin like any other */
 		unsigned int rr = f.rr_counter;
 		bad += first_rail(&f, 0) != static_cast<int>(rr);
-		bad += f.rr_counter != rr;
+		bad += f.rr_counter != (rr + 1) % 2;
 		/* Query fails for rail 2 only: the whole decision is round robin */
 		nccl_net_ofi_inflight_requests_scheduler t(3, 0, fake_query);
 		fake_reset();
@@ -574,6 +574,14 @@ static int test_inflight_requests_scheduler()
 		CHECK(bad == 0);
 		CHECK(warn_count == 0);
 		CHECK(info_count == 1);
+	}
+
+	/* Fallback round robin: a sequence of zero-byte messages alternates the rails */
+	for (int n = 2; n <= 4; n += 2) {
+		nccl_net_ofi_inflight_requests_scheduler s(n, 0, nullptr);
+		for (int i = 0; i < 4 * n; i++) {
+			CHECK(pick_n(&s, 0, n) == i % n);
+		}
 	}
 
 	/* Default query without a profiler plugin: no data, round robin */

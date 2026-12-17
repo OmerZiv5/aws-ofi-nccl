@@ -111,7 +111,8 @@ typedef bool (*nccl_net_ofi_inflight_query_fn_t)(int dev_id,
  *  3. fewest requests (stripes) this scheduler has handed to the rail so far,
  *  4. the scheduler's round-robin position.
  * The round-robin position moves only when rule 4 decides (all rails tie) and
- * never for a zero-byte message.
+ * never for a zero-byte message.  Without inflight data (fallback) it moves
+ * for every message, zero-byte messages included.
  *
  * Messages up to `min_stripe_size' bytes go to one rail.  Larger messages are
  * split into calc_num_stripes() stripes (128 B alignment, offsets in message
