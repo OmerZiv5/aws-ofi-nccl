@@ -151,11 +151,14 @@ static bool within_pct(uint64_t a, uint64_t b, unsigned pct)
 /* Counts warnings while installed as the logger */
 static ncclDebugLogger_t saved_logger;
 static int warn_count;
+static int info_count;
 static void
 counting_logger(ncclDebugLogLevel level, unsigned long, const char *, int, const char *, ...)
 {
 	if (level == NCCL_LOG_WARN) {
 		warn_count++;
+	} else if (level == NCCL_LOG_INFO) {
+		info_count++;
 	}
 }
 
@@ -459,6 +462,8 @@ static int test_inflight_requests_scheduler()
 
 	/* Null or failing query: round robin and a single warning per scheduler */
 	{
+		/* A profiler was requested, so the missing data is a warning */
+		setenv("OFI_PROFILER_PLUGIN", "/nonexistent/profiler.so", 1);
 		saved_logger = ofi_log_function;
 		ofi_log_function = counting_logger;
 		warn_count = 0;
@@ -489,6 +494,23 @@ static int test_inflight_requests_scheduler()
 		CHECK(bad == 0);
 		CHECK(warns_two == 2);
 		CHECK(warn_count == 3);
+	}
+
+	/* No profiler requested: the same fallback logs once at INFO, never WARN */
+	{
+		unsetenv("OFI_PROFILER_PLUGIN");
+		saved_logger = ofi_log_function;
+		ofi_log_function = counting_logger;
+		warn_count = info_count = 0;
+		nccl_net_ofi_inflight_requests_scheduler f(2, 0, failing_query);
+		int bad = 0;
+		for (int i = 0; i < 6; i++) {
+			bad += first_rail(&f, 16) != i % 2;
+		}
+		ofi_log_function = saved_logger;
+		CHECK(bad == 0);
+		CHECK(warn_count == 0);
+		CHECK(info_count == 1);
 	}
 
 	/* Default query without a profiler plugin: no data, round robin */

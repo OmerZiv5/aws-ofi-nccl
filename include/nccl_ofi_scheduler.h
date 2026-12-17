@@ -119,7 +119,8 @@ typedef bool (*nccl_net_ofi_inflight_query_fn_t)(int dev_id,
  * follow in rail order.  Each stripe counts as one request for rule 3.
  *
  * If the query fails for any rail, that decision falls back to pure round
- * robin and a warning is printed once per scheduler.
+ * robin and a message is printed once per scheduler: INFO by default, WARN when
+ * OFI_PROFILER_PLUGIN is set.
  */
 class nccl_net_ofi_inflight_requests_scheduler : public nccl_net_ofi_scheduler {
 public:
@@ -157,7 +158,7 @@ public:
 	size_t min_stripe_size;
 	/* Requests (stripes) this scheduler has handed to each rail (rule 3) */
 	std::vector<uint64_t> sched_reqs;
-	/* Set once the "no inflight data" warning has been printed */
+	/* Set once the "no inflight data" message has been printed */
 	bool warned_unavailable;
 
 private:

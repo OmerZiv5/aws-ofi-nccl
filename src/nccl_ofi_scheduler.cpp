@@ -8,6 +8,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <stdexcept>
 
 #include "nccl_ofi_scheduler.h"
@@ -134,11 +135,21 @@ int nccl_net_ofi_inflight_requests_scheduler::pick_rail(int num_rails, size_t si
 		best = rr_start;
 		if (!this->warned_unavailable) {
 			this->warned_unavailable = true;
-			NCCL_OFI_WARN("Inflight-requests scheduler: per-rail inflight data is "
-				      "unavailable (device %d), using round robin. Set "
-				      "OFI_PROFILER_PLUGIN to a profiler plugin library to "
-				      "enable it.",
-				      this->dev_id);
+			const char *plugin = getenv("OFI_PROFILER_PLUGIN");
+			if (plugin != nullptr && plugin[0] != '\0') {
+				/* The user asked for a profiler, but it delivers no data */
+				NCCL_OFI_WARN("Inflight-requests scheduler: per-rail inflight "
+					      "data is unavailable (device %d) although "
+					      "OFI_PROFILER_PLUGIN is set, using round robin.",
+					      this->dev_id);
+			} else {
+				NCCL_OFI_INFO(NCCL_NET,
+					      "Inflight-requests scheduler: per-rail inflight "
+					      "data is unavailable (device %d), using round "
+					      "robin. Set OFI_PROFILER_PLUGIN to a profiler "
+					      "plugin library to enable it.",
+					      this->dev_id);
+			}
 		}
 	}
 
