@@ -203,6 +203,22 @@ nccl_net_ofi_schedule_t *nccl_net_ofi_inflight_requests_scheduler::get_schedule(
 		left -= stripe_size;
 		rail_id = (rail_id + 1) % num_rails;
 	}
+	/*
+	 * Keep sched_reqs bounded: only the differences between rails matter
+	 * for rule 3.  Subtract the minimum (no underflow, every entry is at
+	 * least the minimum) and cap the lead of a rail over the least used
+	 * one at num_rails.  Without the cap a rail that was avoided for a
+	 * long time (e.g. loaded) would take every message on an inflight tie
+	 * until its count caught up with the lifetime count of the others.
+	 * The cap makes that catch-up at most num_rails picks.
+	 */
+	const uint64_t min_reqs =
+		*std::min_element(this->sched_reqs.begin(), this->sched_reqs.begin() + num_rails);
+	for (int r = 0; r < num_rails; r++) {
+		this->sched_reqs[r] =
+			std::min<uint64_t>(this->sched_reqs[r] - min_reqs, num_rails);
+	}
+
 	NCCL_OFI_TRACE(NCCL_NET,
 		       "scheduler: inflight-requests size %zu first rail %d stripes %d",
 		       size,

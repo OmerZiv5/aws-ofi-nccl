@@ -156,7 +156,9 @@ public:
 	unsigned int rr_counter;
 	/* Minimum size of the message in bytes before message is multiplexed */
 	size_t min_stripe_size;
-	/* Requests (stripes) this scheduler has handed to each rail (rule 3) */
+	/* Requests (stripes) this scheduler has handed to each rail (rule 3),
+	 * relative to the least used rail and capped at num_rails, so only
+	 * the recent difference between rails counts */
 	std::vector<uint64_t> sched_reqs;
 	/* Set once the "no inflight data" message has been printed */
 	bool warned_unavailable;

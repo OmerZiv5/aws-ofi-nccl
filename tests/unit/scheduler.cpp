@@ -45,6 +45,31 @@ static bool fake_query(int dev_id, uint16_t rail_id, uint64_t *bytes, uint64_t *
 	return true;
 }
 
+/* Fake table for up to 4 rails, requests only (rail count is set by the test) */
+static uint64_t fake_n_count[4];
+
+static bool fake_n_query(int, uint16_t rail_id, uint64_t *bytes, uint64_t *count)
+{
+	if (rail_id >= 4) {
+		return false;
+	}
+	*bytes = 0;
+	*count = fake_n_count[rail_id];
+	return true;
+}
+
+/* Schedule a message on `num_rails' rails and return its first rail (-1 on error) */
+static int pick_n(nccl_net_ofi_scheduler *s, size_t size, int num_rails)
+{
+	nccl_net_ofi_schedule_t *sch = s->get_schedule(size, num_rails);
+	if (sch == NULL) {
+		return -1;
+	}
+	int rail = sch->rail_xfer_infos[0].rail_id;
+	s->release_schedule(sch);
+	return rail;
+}
+
 static bool failing_query(int, uint16_t, uint64_t *, uint64_t *)
 {
 	return false;
@@ -263,7 +288,8 @@ static int test_inflight_requests_scheduler()
 		s.sched_reqs[1] = 2;
 		CHECK(first_rail(&s, 10) == 1); /* rule 3 */
 		CHECK(first_rail(&s, 10) == 1); /* rule 3: 5 vs 3 */
-		CHECK(s.sched_reqs[1] == 4);
+		/* Only the difference counts: {5,4} is stored as {1,0} */
+		CHECK(s.sched_reqs[0] == 1 && s.sched_reqs[1] == 0);
 		CHECK(s.rr_counter == 1);
 	}
 
@@ -291,11 +317,48 @@ static int test_inflight_requests_scheduler()
 			s.release_schedule(sch);
 			CHECK(s.rr_counter == 0);
 		}
-		CHECK(s.sched_reqs[0] == 3 && s.sched_reqs[1] == 3);
+		CHECK(s.sched_reqs[0] == 0 && s.sched_reqs[1] == 0);
 		/* Fewer inflight requests still wins for a zero-byte message */
 		fake_count[0] = 1;
 		CHECK(first_rail(&s, 0) == 1);
 		CHECK(s.rr_counter == 0);
+	}
+
+	/*
+	 * A rail that was loaded for a long time must not take every message
+	 * once the rails are equal again: the counter of requests handed out is
+	 * bounded, so the catch-up is at most num_rails (+1) picks in a row.
+	 */
+	for (int n = 2; n <= 4; n += 2) {
+		memset(fake_n_count, 0, sizeof(fake_n_count));
+		nccl_net_ofi_inflight_requests_scheduler s(n, 0, fake_n_query);
+		fake_n_count[0] = 1; /* rail 0 stays loaded */
+		for (int i = 0; i < 1000; i++) {
+			CHECK(pick_n(&s, 16, n) > 0);
+		}
+		fake_n_count[0] = 0; /* all idle, equal inflight data */
+		int run = 0, max_run = 0, prev = -1;
+		bool seen[4] = {};
+		for (int i = 0; i < 8 * n; i++) {
+			int rail = pick_n(&s, 16, n);
+			CHECK(rail >= 0);
+			run = rail == prev ? run + 1 : 1;
+			prev = rail;
+			max_run = run > max_run ? run : max_run;
+			seen[rail] = true;
+			uint64_t lo = s.sched_reqs[0], hi = s.sched_reqs[0];
+			for (int r = 1; r < n; r++) {
+				lo = s.sched_reqs[r] < lo ? s.sched_reqs[r] : lo;
+				hi = s.sched_reqs[r] > hi ? s.sched_reqs[r] : hi;
+			}
+			CHECK(lo == 0);
+			CHECK(hi <= static_cast<uint64_t>(n));
+		}
+		/* n catch-up picks, plus one if round robin points at the same rail */
+		CHECK(max_run <= n + 1);
+		for (int r = 0; r < n; r++) {
+			CHECK(seen[r]);
+		}
 	}
 
 	/* Traced pattern C(64),D(16); ctrl is not counted by the query (PR) */
@@ -455,8 +518,8 @@ static int test_inflight_requests_scheduler()
 		CHECK(sch->rail_xfer_infos[0].msg_size % 128 == 0);
 		CHECK(sch->rail_xfer_infos[1].offset == sch->rail_xfer_infos[0].msg_size);
 		CHECK(sch->rail_xfer_infos[0].msg_size + sch->rail_xfer_infos[1].msg_size == size);
-		/* Each stripe is one request */
-		CHECK(s.sched_reqs[0] == 1 && s.sched_reqs[1] == 1);
+		/* Each stripe is one request, one on each rail: no difference left */
+		CHECK(s.sched_reqs[0] == 0 && s.sched_reqs[1] == 0);
 		s.release_schedule(sch);
 	}
 
