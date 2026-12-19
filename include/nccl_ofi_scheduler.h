@@ -85,49 +85,6 @@ public:
 };
 
 /*
- * @brief 	The threshold scheduler
- *
- * Messages smaller or equal to `ROUND_ROBIN_THRESHOLD' bytes are
- * assigned round-robin; larger messages are multiplexed.
- */
-class nccl_net_ofi_threshold_scheduler : public nccl_net_ofi_scheduler {
-public:
-	/*
-	 * @brief	Construct threshold scheduler
-	 *
-	 * @param	num_rails
-	 *		Number of rails
-	 */
-	nccl_net_ofi_threshold_scheduler(int num_rails);
-
-	/*
-	 * @brief	Create schedule for a message by multiplexing message or
-	 *		assigning the message round-robin depending on the message size
-	 *
-	 *		The caller must ensure serialized access.
-	 * 
-	 * @param	size
-	 *		Size of the message in bytes
-	 * @param	num_rails
-	 *		Number of rails. This parameter must match the number of rails
-	 *		provided to the scheduler initialization routine.
-	 *
-	 * @return	schedule, on success
-	 *		NULL, on others
-	 */
-	nccl_net_ofi_schedule_t *get_schedule(size_t size, int num_rails) override;
-
-	/* Round robin counter */
-	unsigned int rr_small_counter;
-	unsigned int rr_counter;
-	/* threshold for small messages */
-	size_t max_small_msg_size;
-	/* Minimum size of the message in bytes before message is
-	 * multiplexed */
-	size_t min_stripe_size;
-};
-
-/*
  * @brief	Query of the inflight bytes and requests of one rail
  *
  * Same signature as nccl_ofi_prof_query_inflights().  Returns false when no

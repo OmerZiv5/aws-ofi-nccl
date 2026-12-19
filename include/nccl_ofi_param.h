@@ -170,12 +170,6 @@ OFI_NCCL_PARAM(bool, disable_dmabuf, "DISABLE_DMABUF", false);
 OFI_NCCL_PARAM(unsigned long int, min_stripe_size, "MIN_STRIPE_SIZE", (128 * 1024));
 
 /*
- * The round robin scheduler has two round robin counts, for small (likely
- * control) and medium (likely data) messages.  This parameter moves that value.
- */
-OFI_NCCL_PARAM(unsigned long int, sched_max_small_msg_size, "SCHED_MAX_SMALL_RR_SIZE", 64);
-
-/*
  * Deprecated value to control both eager and control bounce counts.
  */
 OFI_NCCL_PARAM_REMOVED(size_t, rdma_min_posted_bounce_buffers,
