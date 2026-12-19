@@ -8,6 +8,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <stdexcept>
 
 #include "nccl_ofi_scheduler.h"
@@ -36,20 +37,18 @@ static inline size_t sizeof_schedule(int num_rails)
  *
  * @param	size
  * 		The size of the message being transmitted.
- * @param 	scheduler_p
- * 		Pointer to threshold scheduler
  * @param 	num_rails
  * 		The number of available rails for transmission.
  *
  * @return	Returns the adjusted number of stripes.
  *
  */
-inline int nccl_net_ofi_threshold_scheduler::get_num_stripes(size_t size, int num_rails)
+static inline int calc_num_stripes(size_t size, int num_rails, size_t min_stripe_size)
 {
 	/* Number of stripes is at least 1 for zero-sized messages and at most equal to num of rails */
-	int num_stripes = (int)std::max(1UL, std::min(NCCL_OFI_DIV_CEIL(size,
-									this->min_stripe_size),
-						      static_cast<long unsigned>(num_rails)));
+	int num_stripes = (int)std::max(1UL,
+					std::min(NCCL_OFI_DIV_CEIL(size, min_stripe_size),
+						 static_cast<long unsigned>(num_rails)));
 
 	/* Start the loop from num_stripes and skip 1, as num_rails % 1 is always true.
 	 * This avoids the overhead of the mod operation in latency-sensitive cases.
@@ -96,7 +95,7 @@ static inline int set_schedule_by_threshold(nccl_net_ofi_threshold_scheduler *sc
 		schedule->rail_xfer_infos[0].msg_size = size;
 		NCCL_OFI_TRACE(NCCL_NET, "scheduler: short size %lu rail %d", size, curr_rail_id);
 	} else {
-		num_stripes = scheduler->get_num_stripes(size, num_rails);
+		num_stripes = calc_num_stripes(size, num_rails, scheduler->min_stripe_size);
 		assert(num_stripes <= num_rails);
 
 		int curr_rail_id = scheduler->rr_counter;
@@ -205,4 +204,131 @@ nccl_net_ofi_threshold_scheduler::nccl_net_ofi_threshold_scheduler(int num_rails
 	  max_small_msg_size(ofi_nccl_sched_max_small_msg_size()),
 	  min_stripe_size(ofi_nccl_min_stripe_size())
 {
+}
+
+nccl_net_ofi_inflight_requests_scheduler::nccl_net_ofi_inflight_requests_scheduler(
+	int num_rails, int dev_id_arg, nccl_net_ofi_inflight_query_fn_t query_arg)
+	: nccl_net_ofi_scheduler(num_rails),
+	  rr_counter(0),
+	  min_stripe_size(ofi_nccl_min_stripe_size()),
+	  warned_unavailable(false),
+	  dev_id(dev_id_arg),
+	  query(query_arg)
+{
+}
+
+/*
+ * Pick the first rail of a message that is split into `num_stripes' stripes.
+ * See the class comment for the rules.  The rails are scanned from the
+ * round-robin position, so among tied rails the first one from it wins.
+ */
+int nccl_net_ofi_inflight_requests_scheduler::pick_rail(int num_rails, size_t size, int num_stripes)
+{
+	const int rr_start = static_cast<int>(this->rr_counter % num_rails);
+	int best = rr_start;
+	uint64_t best_count = 0, best_bytes = 0;
+	bool have_data = this->query != nullptr;
+	bool tied = false;
+
+	for (int i = 0; have_data && i < num_rails; i++) {
+		const int r = (rr_start + i) % num_rails;
+		uint64_t bytes = 0, count = 0;
+		if (!this->query(this->dev_id, static_cast<uint16_t>(r), &bytes, &count)) {
+			have_data = false;
+			break;
+		}
+		if (i == 0) {
+			best_count = count;
+			best_bytes = bytes;
+			continue;
+		}
+		if (count == best_count && bytes == best_bytes) {
+			tied = true;
+		} else if (count < best_count || (count == best_count && bytes < best_bytes)) {
+			best = r;
+			best_count = count;
+			best_bytes = bytes;
+			tied = false;
+		}
+	}
+
+	if (OFI_UNLIKELY(!have_data)) {
+		best = rr_start;
+		if (!this->warned_unavailable) {
+			this->warned_unavailable = true;
+			const char *plugin = getenv("OFI_PROFILER_PLUGIN");
+			if (plugin != nullptr && plugin[0] != '\0') {
+				/* The user asked for a profiler, but it delivers no data */
+				NCCL_OFI_WARN("Inflight-requests scheduler: per-rail inflight "
+					      "data is unavailable (device %d) although "
+					      "OFI_PROFILER_PLUGIN is set, using round robin.",
+					      this->dev_id);
+			} else {
+				NCCL_OFI_INFO(NCCL_NET,
+					      "Inflight-requests scheduler: per-rail inflight "
+					      "data is unavailable (device %d), using round "
+					      "robin. Set OFI_PROFILER_PLUGIN to a profiler "
+					      "plugin library to enable it.",
+					      this->dev_id);
+			}
+		}
+	}
+
+	/* Round robin always moves on without data (including for zero-byte
+	 * messages); with data it moves only when the best rail is tied with
+	 * another one, never for a zero-byte message */
+	if (!have_data || (size > 0 && tied)) {
+		this->rr_counter = (best + num_stripes) % num_rails;
+	}
+	return best;
+}
+
+nccl_net_ofi_schedule_t *nccl_net_ofi_inflight_requests_scheduler::get_schedule(size_t size,
+										int num_rails)
+{
+	/* Align stripes to LL128 requirement */
+	const size_t align = 128;
+
+	assert(num_rails > 0);
+
+	nccl_ofi_freelist::fl_entry *elem = this->schedule_fl->entry_alloc();
+	if (OFI_UNLIKELY(!elem)) {
+		NCCL_OFI_WARN("Failed to allocate schedule");
+		return NULL;
+	}
+
+	nccl_net_ofi_schedule_t *schedule = (nccl_net_ofi_schedule_t *)elem->ptr;
+	assert(schedule);
+	schedule->elem = elem;
+
+	const int num_stripes = calc_num_stripes(size, num_rails, this->min_stripe_size);
+	assert(num_stripes <= num_rails);
+	int rail_id = this->pick_rail(num_rails, size, num_stripes);
+
+	/* Stripe layout: calc_num_stripes() stripes, aligned to 128 B */
+	const size_t max_stripe_size =
+		NCCL_OFI_DIV_CEIL(NCCL_OFI_DIV_CEIL(size, num_stripes), align) * align;
+	size_t left = size;
+	size_t offset = 0;
+
+	schedule->num_xfer_infos = num_stripes;
+	for (int i = 0; i < num_stripes; ++i) {
+		size_t stripe_size = std::min(left, max_stripe_size);
+
+		schedule->rail_xfer_infos[i].rail_id = rail_id;
+		schedule->rail_xfer_infos[i].offset = offset;
+		schedule->rail_xfer_infos[i].msg_size = stripe_size;
+
+		offset += stripe_size;
+		left -= stripe_size;
+		rail_id = (rail_id + 1) % num_rails;
+	}
+
+	NCCL_OFI_TRACE(NCCL_NET,
+		       "scheduler: inflight-requests size %zu first rail %d stripes %d",
+		       size,
+		       static_cast<int>(schedule->rail_xfer_infos[0].rail_id),
+		       num_stripes);
+
+	return schedule;
 }

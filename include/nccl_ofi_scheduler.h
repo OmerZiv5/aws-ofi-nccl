@@ -9,6 +9,7 @@
 #include <pthread.h>
 
 #include "nccl_ofi_freelist.h"
+#include "tracing_impl/nccl_ofi_profiling.h"
 
 /*
  * @brief	Transfer information for a rail.
@@ -124,19 +125,88 @@ public:
 	/* Minimum size of the message in bytes before message is
 	 * multiplexed */
 	size_t min_stripe_size;
+};
+
+/*
+ * @brief	Query of the inflight bytes and requests of one rail
+ *
+ * Same signature as nccl_ofi_prof_query_inflights().  Returns false when no
+ * data is available for the rail.
+ */
+typedef bool (*nccl_net_ofi_inflight_query_fn_t)(int dev_id,
+						 uint16_t rail_id,
+						 uint64_t *inflight_bytes,
+						 uint64_t *inflight_count);
+
+/*
+ * @brief	The inflight-requests scheduler
+ *
+ * Reads the inflight requests and bytes of each rail of device `dev_id'
+ * from a query function, by default nccl_ofi_prof_query_inflights() of the
+ * profiler interface.  That data exists only while a profiler plugin is
+ * loaded (OFI_PROFILER_PLUGIN).
+ *
+ * The first rail of a message is chosen by:
+ *  1. fewest inflight requests,
+ *  2. fewest inflight bytes,
+ *  3. on a tie of 1 and 2, the first of the tied rails from the scheduler's
+ *     round-robin position.
+ * The round-robin position moves only when rule 3 decides (the best rail is
+ * tied with another) and never for a zero-byte message.  Without inflight
+ * data (fallback) it moves for every message, zero-byte messages included.
+ *
+ * Messages up to `min_stripe_size' bytes go to one rail.  Larger messages are
+ * split into calc_num_stripes() stripes (128 B alignment, offsets in message
+ * order); the first stripe goes to the chosen rail and the others
+ * follow in rail order.
+ *
+ * If the query fails for any rail, that decision falls back to pure round
+ * robin and a message is printed once per scheduler: INFO by default, WARN when
+ * OFI_PROFILER_PLUGIN is set.
+ */
+class nccl_net_ofi_inflight_requests_scheduler : public nccl_net_ofi_scheduler {
+public:
+	/*
+	 * @brief	Construct inflight-requests scheduler
+	 *
+	 * @param	num_rails
+	 *		Number of rails
+	 * @param	dev_id
+	 *		Device id passed to the query function
+	 * @param	query
+	 *		Source of the per-rail inflight data
+	 */
+	nccl_net_ofi_inflight_requests_scheduler(
+		int num_rails,
+		int dev_id,
+		nccl_net_ofi_inflight_query_fn_t query = nccl_ofi_prof_query_inflights);
 
 	/*
-	 * @brief	Calculate optimal number of stripes for the payload size
-	 *		based on the min_stripe_size
+	 * @brief	Create schedule for a message
 	 *
-	 * @param	size
-	 *		The size of the message being transmitted
-	 * @param	num_rails
-	 *		The number of available rails for transmission
+	 *		The caller must ensure serialized access; the scheduler has
+	 *		no lock of its own.  In the RDMA protocol every
+	 *		get_schedule() and release_schedule() call runs with the
+	 *		endpoint's ep_lock held.
 	 *
-	 * @return	The adjusted number of stripes
+	 * @return	schedule, on success
+	 *		NULL, on others
 	 */
-	inline int get_num_stripes(size_t size, int num_rails);
+	nccl_net_ofi_schedule_t *get_schedule(size_t size, int num_rails) override;
+
+	/* Round-robin position (rule 3 and the fallback) */
+	unsigned int rr_counter;
+	/* Minimum size of the message in bytes before message is multiplexed */
+	size_t min_stripe_size;
+	/* Set once the "no inflight data" message has been printed */
+	bool warned_unavailable;
+
+private:
+	/* First rail of a message split into `num_stripes' stripes */
+	int pick_rail(int num_rails, size_t size, int num_stripes);
+
+	int dev_id;
+	nccl_net_ofi_inflight_query_fn_t query;
 };
 
 #endif // End NCCL_OFI_SCHEDULER_H_
