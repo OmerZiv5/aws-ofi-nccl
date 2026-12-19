@@ -59,7 +59,8 @@ nccl_ofi_rdma_gin_ep_t::nccl_ofi_rdma_gin_ep_t(nccl_net_ofi_domain_t &domain_arg
 	for (uint16_t r = 0; r < this->num_rails; r++) {
 		rails.emplace_back(r, domain);
 	}
-	this->scheduler = new nccl_net_ofi_threshold_scheduler(this->num_rails);
+	this->scheduler = new nccl_net_ofi_inflight_requests_scheduler(
+		this->num_rails, domain.get_device()->dev_id);
 }
 
 nccl_ofi_rdma_gin_ep_t::~nccl_ofi_rdma_gin_ep_t()

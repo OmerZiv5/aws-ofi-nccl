@@ -1853,8 +1853,14 @@ public:
 	 */
 	nccl_ofi_connection_manager *cm = nullptr;
 
-	/* Message scheduler */
-	nccl_net_ofi_threshold_scheduler scheduler;
+	/* Inflight-requests rail schedulers: one for control messages (spanning
+	 * the control rails) and one for data messages (including eager data).
+	 * Both read the device's per-rail inflight data from the profiler
+	 * interface.  A schedule must be released to the scheduler that created
+	 * it.  Neither has a lock: every get_schedule() and release_schedule()
+	 * call runs with ep_lock held. */
+	nccl_net_ofi_inflight_requests_scheduler ctrl_scheduler;
+	nccl_net_ofi_inflight_requests_scheduler data_scheduler;
 
 protected:
 	/* Maximum RMA inject size supported by the control endpoint. */
