@@ -9,7 +9,7 @@
 #include <pthread.h>
 
 #include "nccl_ofi_freelist.h"
-#include "tracing_impl/nccl_ofi_profiling.h"
+#include "nccl_ofi_inflight.h"
 
 /*
  * @brief	Transfer information for a rail.
@@ -87,7 +87,7 @@ public:
 /*
  * @brief	Query of the inflight bytes and requests of one rail
  *
- * Same signature as nccl_ofi_prof_query_inflights().  Returns false when no
+ * Same signature as nccl_ofi_inflight_query().  Returns false when no
  * data is available for the rail.
  */
 typedef bool (*nccl_net_ofi_inflight_query_fn_t)(int dev_id,
@@ -99,9 +99,9 @@ typedef bool (*nccl_net_ofi_inflight_query_fn_t)(int dev_id,
  * @brief	The inflight-requests scheduler
  *
  * Reads the inflight requests and bytes of each rail of device `dev_id'
- * from a query function, by default nccl_ofi_prof_query_inflights() of the
- * profiler interface.  That data exists only while a profiler plugin is
- * loaded (OFI_PROFILER_PLUGIN).
+ * from a query function, by default nccl_ofi_inflight_query().  The RDMA
+ * code path maintains that data itself; it does not depend on a profiler
+ * plugin.
  *
  * The first rail of a message is chosen by:
  *  1. fewest inflight requests,
@@ -136,7 +136,7 @@ public:
 	nccl_net_ofi_inflight_requests_scheduler(
 		int num_rails,
 		int dev_id,
-		nccl_net_ofi_inflight_query_fn_t query = nccl_ofi_prof_query_inflights);
+		nccl_net_ofi_inflight_query_fn_t query = nccl_ofi_inflight_query);
 
 	/*
 	 * @brief	Create schedule for a message

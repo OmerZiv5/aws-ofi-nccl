@@ -171,14 +171,6 @@ extern void nccl_ofi_prof_record_pending_remove(nccl_net_ofi_rdma_req *request);
 extern void nccl_ofi_prof_set_comm_id(uint64_t comm_id, int dev_id);
 extern void nccl_ofi_prof_clear_comm_id(uint64_t comm_id, int dev_id);
 
-/*
- * Query API: query current number of inflights bytes/requests by device/rail id
- */
-extern bool nccl_ofi_prof_query_inflights(int dev_id,
-					  uint16_t rail_id,
-					  uint64_t *inflight_bytes,
-					  uint64_t *inflight_count);
-
 /* Helper RAII class for auto-setting/clearing current NCCL communicator ID. */
 struct ProfCommIdGuard {
 	ProfCommIdGuard(uint64_t comm_id_arg, int dev_id_arg)

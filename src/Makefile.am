@@ -21,6 +21,7 @@ sources = \
 	nccl_ofi_sendrecv.cpp \
 	nccl_ofi_system.cpp \
 	nccl_ofi_rdma.cpp \
+	nccl_ofi_inflight.cpp \
 	nccl_ofi_scheduler.cpp \
 	nccl_ofi_topo.cpp \
 	nccl_ofi_mr.cpp \

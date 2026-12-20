@@ -141,8 +141,7 @@ int nccl_net_ofi_inflight_requests_scheduler::pick_rail(int num_rails, size_t si
 				NCCL_OFI_INFO(NCCL_NET,
 					      "Inflight-requests scheduler: per-rail inflight "
 					      "data is unavailable (device %d), using round "
-					      "robin. Set OFI_PROFILER_PLUGIN to a profiler "
-					      "plugin library to enable it.",
+					      "robin.",
 					      this->dev_id);
 			}
 		}

@@ -6,7 +6,6 @@
 
 #include <dlfcn.h>
 
-#include <atomic>
 #include <cinttypes>
 
 #include "nccl_ofi_tracepoint.h"
@@ -21,9 +20,6 @@ static uint64_t profiler_events = 0;
 static uint32_t device_count = 0;
 static uint32_t rails_per_device = 0;
 static uint32_t local_rank = UINT32_MAX;
-
-static std::atomic<uint64_t> *inflight_bytes_array = nullptr;
-static std::atomic<uint64_t> *inflight_request_array = nullptr;
 
 static uint32_t get_device_count()
 {
@@ -177,28 +173,6 @@ void nccl_ofi_prof_initialize()
 	/* Get local rank once now and save profiler pointer */
 	local_rank = profiler->get_local_rank();
 	nccl_ofi_profiler_v1 = profiler;
-
-	/*
-	 * Allocate raw inflight data array.
-	 */
-	inflight_bytes_array =
-		new (std::nothrow) std::atomic<uint64_t>[device_count * rails_per_device] { 0 };
-	inflight_request_array =
-		new (std::nothrow) std::atomic<uint64_t>[device_count * rails_per_device] { 0 };
-	if (inflight_bytes_array == nullptr || inflight_request_array == nullptr) {
-		NCCL_OFI_WARN("Failed to allocate inflight data arrays for %u devices X %u rails, "
-			      "inflight data will not be available",
-			      device_count,
-			      rails_per_device);
-		if (inflight_bytes_array != nullptr) {
-			delete[] inflight_bytes_array;
-			inflight_bytes_array = nullptr;
-		}
-		if (inflight_request_array != nullptr) {
-			delete[] inflight_request_array;
-			inflight_request_array = nullptr;
-		}
-	}
 }
 
 void nccl_ofi_prof_terminate()
@@ -210,15 +184,6 @@ void nccl_ofi_prof_terminate()
 	if (profiler_lib != nullptr) {
 		dlclose(profiler_lib);
 		profiler_lib = nullptr;
-	}
-
-	if (inflight_bytes_array != nullptr) {
-		delete[] inflight_bytes_array;
-		inflight_bytes_array = nullptr;
-	}
-	if (inflight_request_array != nullptr) {
-		delete[] inflight_request_array;
-		inflight_request_array = nullptr;
 	}
 }
 
@@ -554,8 +519,9 @@ void nccl_ofi_prof_record_fi_write_end(nccl_net_ofi_rdma_send_comm *comm,
 				       int res,
 				       rdma_send_req *request)
 {
-	uint32_t global_rail_id = request->dev_id * rails_per_device + rail_id;
 	if (OFI_UNLIKELY(nccl_ofi_profiler_v1 != nullptr)) {
+		uint32_t global_rail_id = request->dev_id * rails_per_device + rail_id;
+
 		alignas(64) struct nccl_ofi_profiler_params_v1_t params;
 		set_message_params(&params, &params.fi_write_end_params, comm, request);
 		params.fi_write_end_params.msg_size = msg_size;
@@ -571,17 +537,6 @@ void nccl_ofi_prof_record_fi_write_end(nccl_net_ofi_rdma_send_comm *comm,
 							   &params);
 	}
 
-	/* Raw inflight counters. */
-	if (OFI_LIKELY(res == 0)) {
-		if (OFI_LIKELY(inflight_bytes_array != nullptr)) {
-			inflight_bytes_array[global_rail_id].fetch_add(msg_size,
-								       std::memory_order_relaxed);
-		}
-		if (OFI_LIKELY(inflight_request_array != nullptr)) {
-			inflight_request_array[global_rail_id].fetch_add(1,
-									 std::memory_order_relaxed);
-		}
-	}
 }
 
 static inline size_t get_segment_msg_size(rdma_send_req *request, uint16_t rail_id)
@@ -599,10 +554,10 @@ static inline size_t get_segment_msg_size(rdma_send_req *request, uint16_t rail_
 
 void nccl_ofi_prof_record_fi_write_complete(uint16_t rail_id, rdma_send_req *request)
 {
-	uint32_t global_rail_id = request->dev_id * rails_per_device + rail_id;
-	size_t msg_size = get_segment_msg_size(request, rail_id);
 	if (OFI_UNLIKELY(nccl_ofi_profiler_v1 != nullptr)) {
 		nccl_net_ofi_rdma_send_comm *comm = request->get_send_comm();
+		uint32_t global_rail_id = request->dev_id * rails_per_device + rail_id;
+		size_t msg_size = get_segment_msg_size(request, rail_id);
 
 		alignas(64) struct nccl_ofi_profiler_params_v1_t params;
 		set_message_params(&params, &params.fi_write_complete_params, comm, request);
@@ -621,13 +576,6 @@ void nccl_ofi_prof_record_fi_write_complete(uint16_t rail_id, rdma_send_req *req
 		request->fi_write_start_time[rail_id] = 0;
 	}
 
-	/* Raw inflight counters. */
-	if (OFI_LIKELY(inflight_bytes_array != nullptr)) {
-		inflight_bytes_array[global_rail_id].fetch_sub(msg_size, std::memory_order_relaxed);
-	}
-	if (OFI_LIKELY(inflight_request_array != nullptr)) {
-		inflight_request_array[global_rail_id].fetch_sub(1, std::memory_order_relaxed);
-	}
 }
 
 void nccl_ofi_prof_record_fi_writedata_start(nccl_net_ofi_rdma_send_comm *comm,
@@ -655,8 +603,9 @@ void nccl_ofi_prof_record_fi_writedata_end(nccl_net_ofi_rdma_send_comm *comm,
 					   int res,
 					   rdma_send_req *request)
 {
-	uint32_t global_rail_id = request->dev_id * rails_per_device + rail_id;
 	if (OFI_UNLIKELY(nccl_ofi_profiler_v1 != nullptr)) {
+		uint32_t global_rail_id = request->dev_id * rails_per_device + rail_id;
+
 		alignas(64) struct nccl_ofi_profiler_params_v1_t params;
 		set_message_params(&params, &params.fi_writedata_end_params, comm, request);
 		params.fi_writedata_end_params.msg_size = msg_size;
@@ -672,25 +621,14 @@ void nccl_ofi_prof_record_fi_writedata_end(nccl_net_ofi_rdma_send_comm *comm,
 			&params);
 	}
 
-	/* Raw inflight counters. */
-	if (OFI_LIKELY(res == 0)) {
-		if (OFI_LIKELY(inflight_bytes_array != nullptr)) {
-			inflight_bytes_array[global_rail_id].fetch_add(msg_size,
-								       std::memory_order_relaxed);
-		}
-		if (OFI_LIKELY(inflight_request_array != nullptr)) {
-			inflight_request_array[global_rail_id].fetch_add(1,
-									 std::memory_order_relaxed);
-		}
-	}
 }
 
 void nccl_ofi_prof_record_fi_writedata_complete(uint16_t rail_id, rdma_send_req *request)
 {
-	uint32_t global_rail_id = request->dev_id * rails_per_device + rail_id;
-	size_t msg_size = get_segment_msg_size(request, rail_id);
 	if (OFI_UNLIKELY(nccl_ofi_profiler_v1 != nullptr)) {
 		nccl_net_ofi_rdma_send_comm *comm = request->get_send_comm();
+		uint32_t global_rail_id = request->dev_id * rails_per_device + rail_id;
+		size_t msg_size = get_segment_msg_size(request, rail_id);
 
 		alignas(64) struct nccl_ofi_profiler_params_v1_t params;
 		set_message_params(&params, &params.fi_writedata_complete_params, comm, request);
@@ -709,13 +647,6 @@ void nccl_ofi_prof_record_fi_writedata_complete(uint16_t rail_id, rdma_send_req 
 		request->fi_write_start_time[rail_id] = 0;
 	}
 
-	/* Raw inflight counters. */
-	if (OFI_LIKELY(inflight_bytes_array != nullptr)) {
-		inflight_bytes_array[global_rail_id].fetch_sub(msg_size, std::memory_order_relaxed);
-	}
-	if (OFI_LIKELY(inflight_request_array != nullptr)) {
-		inflight_request_array[global_rail_id].fetch_sub(1, std::memory_order_relaxed);
-	}
 }
 
 void nccl_ofi_prof_record_fi_sendmsg_start(nccl_net_ofi_rdma_send_comm *comm,
@@ -744,9 +675,10 @@ void nccl_ofi_prof_record_fi_sendmsg_end(nccl_net_ofi_rdma_send_comm *comm,
 					 int res,
 					 rdma_send_req *request)
 {
-	uint32_t global_rail_id = request->dev_id * rails_per_device + rail_id;
 	if (OFI_UNLIKELY(nccl_ofi_profiler_v1 != nullptr &&
 			 profiler_events & NCCL_OFI_PROFILE_EVENT_CATEGORY_EAGER)) {
+		uint32_t global_rail_id = request->dev_id * rails_per_device + rail_id;
+
 		alignas(64) struct nccl_ofi_profiler_params_v1_t params;
 		params.fi_sendmsg_end_params.msg_size = msg_size;
 		params.fi_sendmsg_end_params.remote_rank = comm->remote_rank;
@@ -761,17 +693,6 @@ void nccl_ofi_prof_record_fi_sendmsg_end(nccl_net_ofi_rdma_send_comm *comm,
 							   &params);
 	}
 
-	/* Raw inflight counters. */
-	if (OFI_LIKELY(res == 0)) {
-		if (OFI_LIKELY(inflight_bytes_array != nullptr)) {
-			inflight_bytes_array[global_rail_id].fetch_add(msg_size,
-								       std::memory_order_relaxed);
-		}
-		if (OFI_LIKELY(inflight_request_array != nullptr)) {
-			inflight_request_array[global_rail_id].fetch_add(1,
-									 std::memory_order_relaxed);
-		}
-	}
 }
 
 void nccl_ofi_prof_record_fi_writemsg_start(rdma_recv_req *request,
@@ -851,11 +772,11 @@ void nccl_ofi_prof_record_eager_send_complete(int dev_id,
 					      rdma_send_req *request)
 {
 	assert(request->eager);
-	uint32_t global_rail_id = request->dev_id * rails_per_device + rail_id;
-	size_t msg_size = get_segment_msg_size(request, rail_id);
 	if (OFI_UNLIKELY(nccl_ofi_profiler_v1 != nullptr &&
 			 profiler_events & NCCL_OFI_PROFILE_EVENT_CATEGORY_EAGER)) {
 		nccl_net_ofi_rdma_send_comm *s_comm = (nccl_net_ofi_rdma_send_comm *)comm;
+		uint32_t global_rail_id = request->dev_id * rails_per_device + rail_id;
+		size_t msg_size = get_segment_msg_size(request, rail_id);
 
 		alignas(64) struct nccl_ofi_profiler_params_v1_t params;
 		set_message_params(&params, &params.eager_send_complete_params, s_comm, request);
@@ -878,13 +799,6 @@ void nccl_ofi_prof_record_eager_send_complete(int dev_id,
 		request->fi_write_start_time[rail_id] = 0;
 	}
 
-	/* Raw inflight counters. */
-	if (OFI_LIKELY(inflight_bytes_array != nullptr)) {
-		inflight_bytes_array[global_rail_id].fetch_sub(msg_size, std::memory_order_relaxed);
-	}
-	if (OFI_LIKELY(inflight_request_array != nullptr)) {
-		inflight_request_array[global_rail_id].fetch_sub(1, std::memory_order_relaxed);
-	}
 }
 
 void nccl_ofi_prof_record_eager_recv(nccl_ofi_recv_eager_entry *eager_entry,
@@ -1180,20 +1094,4 @@ void nccl_ofi_prof_clear_comm_id(uint64_t comm_id, int dev_id)
 						   NCCL_OFI_PROFILE_EVENT_INSTANT,
 						   nullptr);
 	}
-}
-
-bool nccl_ofi_prof_query_inflights(int dev_id,
-				   uint16_t rail_id,
-				   uint64_t *inflight_bytes,
-				   uint64_t *inflight_count)
-{
-	if (OFI_UNLIKELY(inflight_bytes_array == nullptr || inflight_request_array == nullptr)) {
-		/* data not available. */
-		return false;
-	}
-
-	uint32_t global_rail_id = dev_id * rails_per_device + rail_id;
-	*inflight_bytes = inflight_bytes_array[global_rail_id].load(std::memory_order_relaxed);
-	*inflight_count = inflight_request_array[global_rail_id].load(std::memory_order_relaxed);
-	return true;
 }
