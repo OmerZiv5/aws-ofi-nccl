@@ -84,24 +84,26 @@ public:
 };
 
 /*
- * @brief 	The threshold scheduler
+ * @brief 	The round-robin scheduler
  *
- * Messages smaller or equal to `ROUND_ROBIN_THRESHOLD' bytes are
- * assigned round-robin; larger messages are multiplexed.
+ * The first rail of each message is the rail of a round-robin counter.
+ * Messages larger than `min_stripe_size' are striped over several
+ * rails, starting at that rail.
  */
-class nccl_net_ofi_threshold_scheduler : public nccl_net_ofi_scheduler {
+class nccl_net_ofi_round_robin_scheduler : public nccl_net_ofi_scheduler {
 public:
 	/*
-	 * @brief	Construct threshold scheduler
+	 * @brief	Construct round-robin scheduler
 	 *
 	 * @param	num_rails
 	 *		Number of rails
 	 */
-	nccl_net_ofi_threshold_scheduler(int num_rails);
+	nccl_net_ofi_round_robin_scheduler(int num_rails);
 
 	/*
-	 * @brief	Create schedule for a message by multiplexing message or
-	 *		assigning the message round-robin depending on the message size
+	 * @brief	Create schedule for a message: the first stripe is
+	 *		assigned to the rail of the round-robin counter and the
+	 *		counter advances past the stripes of the message
 	 *
 	 *		The caller must ensure serialized access.
 	 * 
@@ -117,10 +119,7 @@ public:
 	nccl_net_ofi_schedule_t *get_schedule(size_t size, int num_rails) override;
 
 	/* Round robin counter */
-	unsigned int rr_small_counter;
 	unsigned int rr_counter;
-	/* threshold for small messages */
-	size_t max_small_msg_size;
 	/* Minimum size of the message in bytes before message is
 	 * multiplexed */
 	size_t min_stripe_size;

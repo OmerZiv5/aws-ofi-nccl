@@ -1832,8 +1832,11 @@ public:
 	 */
 	nccl_ofi_connection_manager *cm = nullptr;
 
-	/* Message scheduler */
-	nccl_net_ofi_threshold_scheduler scheduler;
+	/* Round-robin rail schedulers: one for control messages and one for
+	 * data messages. A schedule must be released to the scheduler that
+	 * created it. Neither has a lock: callers hold ep_lock. */
+	nccl_net_ofi_round_robin_scheduler ctrl_scheduler;
+	nccl_net_ofi_round_robin_scheduler data_scheduler;
 
 protected:
 	/* Maximum RMA inject size supported by the control endpoint. */

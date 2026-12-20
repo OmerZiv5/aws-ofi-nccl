@@ -6,6 +6,9 @@
 
 #include <stdint.h>
 
+#include <algorithm>
+#include <vector>
+
 #include <nccl/err.h>
 #include <nccl/net.h>
 
@@ -123,189 +126,111 @@ static inline int test_multiplexer(nccl_net_ofi_scheduler *scheduler,
 	return ret;
 }
 
-static inline int test_threshold_scheduler()
+/*
+ * Verify a schedule of `msg_size' bytes that is split into `num_stripes'
+ * stripes on consecutive rails starting at `first_rail'. Stripes are 128 B
+ * aligned and have offsets in message order.
+ */
+static inline int test_stripes(nccl_net_ofi_scheduler *scheduler,
+			       int num_rails,
+			       size_t msg_size,
+			       int num_stripes,
+			       int first_rail)
 {
-	size_t align = 128;
-	int num_rails = 4;
-	int num_stripes = 0;
+	const size_t align = 128;
+	size_t stripe_size = NCCL_OFI_DIV_CEIL(NCCL_OFI_DIV_CEIL(msg_size, num_stripes), align) * align;
+	std::vector<int> rail_ids(num_stripes);
+	std::vector<size_t> offsets(num_stripes);
+	std::vector<size_t> sizes(num_stripes);
+	size_t left = msg_size;
+
+	for (int idx = 0; idx < num_stripes; idx++) {
+		rail_ids[idx] = (first_rail + idx) % num_rails;
+		offsets[idx] = msg_size - left;
+		sizes[idx] = std::min(left, stripe_size);
+		left -= sizes[idx];
+	}
+
+	return test_multiplexer(scheduler, num_rails, msg_size, num_stripes,
+				rail_ids.data(), offsets.data(), sizes.data());
+}
+
+static inline int test_round_robin_scheduler()
+{
+	const size_t align = 128;
+	const size_t min_stripe_size = ofi_nccl_min_stripe_size();
 	int ret = 0;
 
-	size_t min_stripe_size = 4096;
+	/* The first rail of single-stripe messages rotates over the rails,
+	 * independent of the message size. Zero-sized messages rotate too. */
+	const size_t small_sizes[] = {0, 1, 64, 1024, 100 * 1024};
+	for (int num_rails : {2, 4}) {
+		nccl_net_ofi_scheduler *scheduler = new nccl_net_ofi_round_robin_scheduler(num_rails);
+		for (int iter = 0; iter < 8 * num_rails; iter++) {
+			size_t size = small_sizes[iter % 5];
+			ret = test_stripes(scheduler, num_rails, size, 1, iter % num_rails);
+			if (ret) {
+				NCCL_OFI_WARN("Round-robin verification failed for %d rails, iteration %d",
+					      num_rails, iter);
+				delete scheduler;
+				return ret;
+			}
+		}
+		delete scheduler;
+	}
 
-	ofi_nccl_min_stripe_size.set(4096);
-	ofi_nccl_sched_max_small_msg_size.set(64);
-
-	nccl_net_ofi_scheduler *scheduler = new nccl_net_ofi_threshold_scheduler(num_rails);
-
-	/* To ensure that the LL128 alignment is maintained below message sizes are tested between the multiple of
-	`min_stripe_size`
-	1. min_stripe_size + 1
-	2. min_stripe_size + align - 1
-	3. min_stripe_size + align
-	4. min_stripe_size + align + 1
-	5. 2*min_stripe_size - 1
-	6. 2*min_stripe_size
-	*/
-
-	/* Verify that message with less than or equal to `min_stripe_size' bytes is assigned
-	 * round-robin. Verify that zero-sized messages is also assigned one rail and follow
-	 * round-robin algorithm */
-	num_stripes = 1;
-	size_t msg_sizes_1[6] = {0,
-	                         (min_stripe_size / 2) + align - 1,
-	                         (min_stripe_size / 2) + align,
-	                         (min_stripe_size / 2) + align + 1,
-	                         min_stripe_size - 1,
-	                         min_stripe_size};
-	size_t msg_size_per_stripe_1[6][1] =
-		{{msg_sizes_1[0]}, {msg_sizes_1[1]}, {msg_sizes_1[2]}, {msg_sizes_1[3]}, {msg_sizes_1[4]}, {msg_sizes_1[5]}};
-	int rail_ids_1[6][1] = {{0}, {0}, {1}, {2}, {3}, {0}}; /* In round-robin for each iteration a new rail-id is used */
-	size_t offsets_1[6][1] = {{0}, {0}, {0}, {0}, {0}, {0}}; /* Offset remaines 0 in round robin */
-	for (int iter = 0; iter < 6; iter++) {
-		ret = test_multiplexer(scheduler,
-		                       num_rails,
-		                       msg_sizes_1[iter],
-		                       num_stripes,
-		                       rail_ids_1[iter],
-		                       offsets_1[iter],
-		                       msg_size_per_stripe_1[iter]);
+	/* Messages above min_stripe_size are split into stripes. The first
+	 * stripe is on the rail of the counter and the counter advances past
+	 * the stripes. */
+	int num_rails = 4;
+	nccl_net_ofi_scheduler *scheduler = new nccl_net_ofi_round_robin_scheduler(num_rails);
+	struct {
+		size_t size;
+		int num_stripes;
+		int first_rail;
+	} large_msgs[] = {
+		{1, 1, 0},					/* counter 0 -> 1 */
+		{min_stripe_size + 1, 2, 1},			/* counter 1 -> 3 */
+		{min_stripe_size + align, 2, 3},		/* counter 3 -> 1 */
+		{(2 * min_stripe_size) + align + 1, 2, 1},	/* counter 1 -> 3 */
+		{(3 * min_stripe_size) + 1, 4, 3},		/* counter 3 -> 3 */
+		{4 * min_stripe_size, 4, 3},			/* counter 3 -> 3 */
+		{0, 1, 3},					/* counter 3 -> 0 */
+		{64, 1, 0},					/* counter 0 -> 1 */
+	};
+	for (const auto &msg : large_msgs) {
+		ret = test_stripes(scheduler, num_rails, msg.size, msg.num_stripes, msg.first_rail);
 		if (ret) {
-			NCCL_OFI_WARN("Verification failed");
+			NCCL_OFI_WARN("Striping verification failed for size %zu", msg.size);
+			delete scheduler;
 			return ret;
 		}
 	}
-
-	/* Verify that messages with greater than the `min_stripe_size' but less than 2x `min_stripe_size`
-	 * bytes are assigned 2 rail multiplexing */
-	num_stripes = 2;
-	size_t msg_sizes_2[6] = {min_stripe_size + 1,
-	                         min_stripe_size + align - 1,
-	                         min_stripe_size + align,
-	                         min_stripe_size + align + 1,
-	                         (2 * min_stripe_size) - 1,
-	                         (2 * min_stripe_size)};
-	size_t stripe_size[6];
-	size_t remaining_stripe_size[6];
-	for (int iter = 0; iter < 6; iter++) {
-		stripe_size[iter] = NCCL_OFI_DIV_CEIL(NCCL_OFI_DIV_CEIL(msg_sizes_2[iter], num_stripes), align) * align;
-		remaining_stripe_size[iter] = msg_sizes_2[iter] - stripe_size[iter];
-	}
-
-	/* For each message ensure that two rails are used. Also ensure that the rail-id pairs
-	 * are round-robin between each schedule */
-	int rail_ids_2[6][2] = {{1, 2}, {3, 0}, {1, 2}, {3, 0}, {1, 2}, {3, 0}};
-	size_t offsets_2[6][2] = {{0, stripe_size[0]},
-				  {0, stripe_size[1]},
-				  {0, stripe_size[2]},
-				  {0, stripe_size[3]},
-				  {0, stripe_size[4]},
-				  {0, stripe_size[5]}};
-	size_t msg_size_per_stripe_2[6][2] = {{stripe_size[0], remaining_stripe_size[0]},
-	                                      {stripe_size[1], remaining_stripe_size[1]},
-	                                      {stripe_size[2], remaining_stripe_size[2]},
-	                                      {stripe_size[3], remaining_stripe_size[3]},
-	                                      {stripe_size[4], remaining_stripe_size[4]},
-	                                      {stripe_size[5], remaining_stripe_size[5]}};
-	for (int iter = 0; iter < 6; iter++) {
-		ret = test_multiplexer(scheduler,
-		                       num_rails,
-		                       msg_sizes_2[iter],
-		                       num_stripes,
-		                       rail_ids_2[iter],
-		                       offsets_2[iter],
-		                       msg_size_per_stripe_2[iter]);
-		if (ret) {
-			NCCL_OFI_WARN("Verification failed");
-			return ret;
-		}
-	}
-
-	/* Verify that messages with greater than the 2x `min_stripe_size' but less than or equal to
-	 * 3x `min_stripe_size` bytes are also assigned 2 rail multiplexing */
-	num_stripes = 2;
-	size_t msg_sizes_3[6] = {(2 * min_stripe_size) + 1,
-	                         (2 * min_stripe_size) + align - 1,
-	                         (2 * min_stripe_size) + align,
-	                         (2 * min_stripe_size) + align + 1,
-	                         (3 * min_stripe_size) - 1,
-	                         (3 * min_stripe_size)};
-	for (int iter = 0; iter < 6; iter++) {
-		stripe_size[iter] = NCCL_OFI_DIV_CEIL(NCCL_OFI_DIV_CEIL(msg_sizes_3[iter], num_stripes), align) * align;
-		remaining_stripe_size[iter] = msg_sizes_3[iter] - (2 * stripe_size[iter]) / 2;
-	}
-	/* For each message ensure that three rails are used. Also ensure that the rail-id triplets
-	 * are round-robin between each schedule */
-	int rail_ids_3[6][2] = {{1, 2}, {3, 0}, {1, 2}, {3, 0}, {1, 2}, {3, 0}};
-	size_t offsets_3[6][2] = {{0, (stripe_size[0] * 2) / 2},
-				  {0, (stripe_size[1] * 2) / 2},
-				  {0, (stripe_size[2] * 2) / 2},
-				  {0, (stripe_size[3] * 2) / 2},
-				  {0, (stripe_size[4] * 2) / 2},
-				  {0, (stripe_size[5] * 2) / 2}};
-	size_t msg_size_per_stripe_3[6][2] = {{(stripe_size[0] * 2) / 2, remaining_stripe_size[0]},
-	                                      {(stripe_size[1] * 2) / 2, remaining_stripe_size[1]},
-	                                      {(stripe_size[2] * 2) / 2, remaining_stripe_size[2]},
-	                                      {(stripe_size[3] * 2) / 2, remaining_stripe_size[3]},
-	                                      {(stripe_size[4] * 2) / 2, remaining_stripe_size[4]},
-	                                      {(stripe_size[5] * 2) / 2, remaining_stripe_size[5]}};
-
-	for (int iter = 0; iter < 6; iter++) {
-		ret = test_multiplexer(scheduler,
-		                       num_rails,
-		                       msg_sizes_3[iter],
-		                       num_stripes,
-		                       rail_ids_3[iter],
-		                       offsets_3[iter],
-		                       msg_size_per_stripe_3[iter]);
-		if (ret) {
-			NCCL_OFI_WARN("Verification failed");
-			return ret;
-		}
-	}
-
-	/* Verify that messages with greater than the 3x `min_stripe_size' are assigned 4 rail multiplexing */
-	num_stripes = 4;
-	size_t msg_sizes_4[6] = {(3 * min_stripe_size) + 1,
-	                         (3 * min_stripe_size) + align - 1,
-	                         (3 * min_stripe_size) + align,
-	                         (3 * min_stripe_size) + align + 1,
-	                         (4 * min_stripe_size) - 1,
-	                         (4 * min_stripe_size)};
-	for (int iter = 0; iter < 6; iter++) {
-		stripe_size[iter] = NCCL_OFI_DIV_CEIL(NCCL_OFI_DIV_CEIL(msg_sizes_4[iter], num_stripes), align) * align;
-		remaining_stripe_size[iter] = msg_sizes_4[iter] - (3 * stripe_size[iter]);
-	}
-	/* For each message ensure that all four rails are used. */
-	int rail_ids_4[6][4] = {{1, 2, 3, 0}, {1, 2, 3, 0}, {1, 2, 3, 0}, {1, 2, 3, 0}, {1, 2, 3, 0}, {1, 2, 3, 0}};
-	size_t offsets_4[6][4] = {{0, stripe_size[0], stripe_size[0] * 2, stripe_size[0] * 3},
-				  {0, stripe_size[1], stripe_size[1] * 2, stripe_size[1] * 3},
-				  {0, stripe_size[2], stripe_size[2] * 2, stripe_size[2] * 3},
-				  {0, stripe_size[3], stripe_size[3] * 2, stripe_size[3] * 3},
-				  {0, stripe_size[4], stripe_size[4] * 2, stripe_size[4] * 3},
-				  {0, stripe_size[5], stripe_size[5] * 2, stripe_size[5] * 3}};
-	size_t msg_size_per_stripe_4[6][4] = {{stripe_size[0], stripe_size[0], stripe_size[0], remaining_stripe_size[0]},
-	                                      {stripe_size[1], stripe_size[1], stripe_size[1], remaining_stripe_size[1]},
-	                                      {stripe_size[2], stripe_size[2], stripe_size[2], remaining_stripe_size[2]},
-	                                      {stripe_size[3], stripe_size[3], stripe_size[3], remaining_stripe_size[3]},
-	                                      {stripe_size[4], stripe_size[4], stripe_size[4], remaining_stripe_size[4]},
-	                                      {stripe_size[5], stripe_size[5], stripe_size[5], remaining_stripe_size[5]}};
-
-	for (int iter = 0; iter < 6; iter++) {
-		ret = test_multiplexer(scheduler,
-		                       num_rails,
-		                       msg_sizes_4[iter],
-		                       num_stripes,
-		                       rail_ids_4[iter],
-		                       offsets_4[iter],
-		                       msg_size_per_stripe_4[iter]);
-		if (ret) {
-			NCCL_OFI_WARN("Verification failed");
-			return ret;
-		}
-	}
-
 	delete scheduler;
-	return 0;
+
+	/* Two instances rotate independently of each other */
+	nccl_net_ofi_scheduler *ctrl_scheduler = new nccl_net_ofi_round_robin_scheduler(num_rails);
+	nccl_net_ofi_scheduler *data_scheduler = new nccl_net_ofi_round_robin_scheduler(num_rails);
+	struct {
+		bool ctrl;
+		size_t size;
+		int first_rail;
+	} interleaved[] = {
+		{true, 64, 0}, {false, 1024, 0}, {true, 64, 1}, {true, 64, 2},
+		{false, 1024, 1}, {true, 64, 3}, {false, 1024, 2}, {true, 64, 0},
+	};
+	for (const auto &msg : interleaved) {
+		ret = test_stripes(msg.ctrl ? ctrl_scheduler : data_scheduler, num_rails,
+				   msg.size, 1, msg.first_rail);
+		if (ret) {
+			NCCL_OFI_WARN("Independence verification failed");
+			break;
+		}
+	}
+	delete ctrl_scheduler;
+	delete data_scheduler;
+
+	return ret;
 }
 
 int main(int argc, char *argv[])
@@ -314,7 +239,7 @@ int main(int argc, char *argv[])
 
 	unit_test_init();
 
-	ret = test_threshold_scheduler();
+	ret = test_round_robin_scheduler();
 
 	/** Success!? **/
 	return ret;
