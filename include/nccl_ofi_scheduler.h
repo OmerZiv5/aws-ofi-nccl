@@ -100,16 +100,18 @@ public:
  *     round-robin position.
  * The round-robin position moves only when rule 3 decides (the best rail is
  * tied with another) and never for a zero-byte message.  Without inflight
- * data (fallback) it moves for every message, zero-byte messages included.
+ * data (plain round robin, see below) it moves for every message, zero-byte
+ * messages included.
  *
  * Messages up to `min_stripe_size' bytes go to one rail.  Larger messages are
  * split into calc_num_stripes() stripes (128 B alignment, offsets in message
  * order); the first stripe goes to the chosen rail and the others
  * follow in rail order.
  *
- * Without a counter array (nullptr) every decision is pure round robin and a
- * message is printed once per scheduler: INFO by default, WARN when
- * OFI_PROFILER_PLUGIN is set.
+ * Without a counter array (nullptr) the scheduler is a plain round robin that
+ * does not read any inflight data. The control messages of an endpoint use it
+ * that way: their rail does not depend on the load of the data rails, and the
+ * decision costs no counter reads.
  */
 class nccl_net_ofi_inflight_requests_scheduler : public nccl_net_ofi_scheduler {
 public:
@@ -119,7 +121,7 @@ public:
 	 * @param	num_rails
 	 *		Number of rails
 	 * @param	counters
-	 *		Inflight data of the `num_rails' rails, or nullptr for
+	 *		Inflight data of the `num_rails' rails, or nullptr for plain
 	 *		round robin. Must outlive the scheduler.
 	 */
 	nccl_net_ofi_inflight_requests_scheduler(int num_rails,
@@ -143,8 +145,6 @@ public:
 	unsigned int rr_counter;
 	/* Minimum size of the message in bytes before message is multiplexed */
 	size_t min_stripe_size;
-	/* Set once the "no inflight data" message has been printed */
-	bool warned_unavailable;
 
 private:
 	/* First rail of a message split into `num_stripes' stripes */

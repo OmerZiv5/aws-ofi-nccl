@@ -85,7 +85,6 @@ nccl_net_ofi_inflight_requests_scheduler::nccl_net_ofi_inflight_requests_schedul
 	: nccl_net_ofi_scheduler(num_rails),
 	  rr_counter(0),
 	  min_stripe_size(ofi_nccl_min_stripe_size()),
-	  warned_unavailable(false),
 	  counters(counters_arg)
 {
 }
@@ -94,58 +93,52 @@ nccl_net_ofi_inflight_requests_scheduler::nccl_net_ofi_inflight_requests_schedul
  * Pick the first rail of a message that is split into `num_stripes' stripes.
  * See the class comment for the rules.  The rails are scanned from the
  * round-robin position, so among tied rails the first one from it wins.
+ *
+ * Hot path: the counters are read directly (no query call per rail) and the
+ * rail index wraps with a compare instead of a modulo. rr_counter is always
+ * below num_rails and num_stripes <= num_rails.
  */
 int nccl_net_ofi_inflight_requests_scheduler::pick_rail(int num_rails, size_t size, int num_stripes)
 {
-	const int rr_start = static_cast<int>(this->rr_counter % num_rails);
-	int best = rr_start;
-	uint64_t best_count = 0, best_bytes = 0;
-	bool have_data = this->counters != nullptr;
+	assert(this->rr_counter < static_cast<unsigned int>(num_rails));
+	int best = static_cast<int>(this->rr_counter);
 	bool tied = false;
 
-	for (int i = 0; have_data && i < num_rails; i++) {
-		const int r = (rr_start + i) % num_rails;
-		const uint64_t bytes = this->counters[r].bytes;
-		const uint64_t count = this->counters[r].count;
-		if (i == 0) {
-			best_count = count;
-			best_bytes = bytes;
-			continue;
-		}
-		if (count == best_count && bytes == best_bytes) {
-			tied = true;
-		} else if (count < best_count || (count == best_count && bytes < best_bytes)) {
-			best = r;
-			best_count = count;
-			best_bytes = bytes;
-			tied = false;
-		}
-	}
+	if (this->counters != nullptr) {
+		const nccl_ofi_inflight_counter *c = this->counters;
+		uint64_t best_count = c[best].count;
+		uint64_t best_bytes = c[best].bytes;
+		int r = best;
 
-	if (OFI_UNLIKELY(!have_data)) {
-		best = rr_start;
-		if (!this->warned_unavailable) {
-			this->warned_unavailable = true;
-			const char *plugin = getenv("OFI_PROFILER_PLUGIN");
-			if (plugin != nullptr && plugin[0] != '\0') {
-				/* The user asked for a profiler, but it delivers no data */
-				NCCL_OFI_WARN("Inflight-requests scheduler: per-rail inflight data is "
-					      "unavailable although OFI_PROFILER_PLUGIN is set, using "
-					      "round robin.");
-			} else {
-				NCCL_OFI_INFO(NCCL_NET,
-					      "Inflight-requests scheduler: per-rail inflight data is "
-					      "unavailable, using round robin.");
+		for (int i = 1; i < num_rails; i++) {
+			if (++r == num_rails) {
+				r = 0;
+			}
+			const uint64_t count = c[r].count;
+			const uint64_t bytes = c[r].bytes;
+			if (count == best_count && bytes == best_bytes) {
+				tied = true;
+			} else if (count < best_count || (count == best_count && bytes < best_bytes)) {
+				best = r;
+				best_count = count;
+				best_bytes = bytes;
+				tied = false;
 			}
 		}
+
+		/* The round-robin position moves only when the best rail is tied with
+		 * another one, never for a zero-byte message */
+		if (size == 0 || !tied) {
+			return best;
+		}
 	}
 
-	/* Round robin always moves on without data (including for zero-byte
-	 * messages); with data it moves only when the best rail is tied with
-	 * another one, never for a zero-byte message */
-	if (!have_data || (size > 0 && tied)) {
-		this->rr_counter = (best + num_stripes) % num_rails;
+	/* Plain round robin always moves on, zero-byte messages included */
+	int next = best + num_stripes;
+	if (next >= num_rails) {
+		next -= num_rails;
 	}
+	this->rr_counter = static_cast<unsigned int>(next);
 	return best;
 }
 
@@ -187,7 +180,9 @@ nccl_net_ofi_schedule_t *nccl_net_ofi_inflight_requests_scheduler::get_schedule(
 
 		offset += stripe_size;
 		left -= stripe_size;
-		rail_id = (rail_id + 1) % num_rails;
+		if (++rail_id == num_rails) {
+			rail_id = 0;
+		}
 	}
 
 	NCCL_OFI_TRACE(NCCL_NET,

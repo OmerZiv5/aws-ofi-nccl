@@ -55,20 +55,6 @@ static int first_rail(nccl_net_ofi_scheduler *s, size_t size)
 	return pick_n(s, size, 2);
 }
 
-/* Counts warnings while installed as the logger */
-static ncclDebugLogger_t saved_logger;
-static int warn_count;
-static int info_count;
-static void
-counting_logger(ncclDebugLogLevel level, unsigned long, const char *, int, const char *, ...)
-{
-	if (level == NCCL_LOG_WARN) {
-		warn_count++;
-	} else if (level == NCCL_LOG_INFO) {
-		info_count++;
-	}
-}
-
 static int test_inflight_requests_scheduler()
 {
 	/* Rule 1: fewer inflight requests wins, even with more inflight bytes */
@@ -166,47 +152,23 @@ static int test_inflight_requests_scheduler()
 		s.release_schedule(sch);
 	}
 
-	/* No counters: round robin and a single warning per scheduler */
+	/* No counters (control messages, GIN): plain round robin, counters never read */
 	{
-		/* A profiler was requested, so the missing data is a warning */
-		setenv("OFI_PROFILER_PLUGIN", "/nonexistent/profiler.so", 1);
-		saved_logger = ofi_log_function;
-		ofi_log_function = counting_logger;
-		warn_count = 0;
+		fake_reset();
+		fake[0].count = 5; /* ignored */
 		nccl_net_ofi_inflight_requests_scheduler f(2, nullptr);
-		nccl_net_ofi_inflight_requests_scheduler n(2, nullptr);
 		int bad = 0;
 		for (int i = 0; i < 6; i++) {
 			bad += first_rail(&f, 16) != i % 2;
-			bad += first_rail(&n, 16) != i % 2;
 		}
-		/* Without data a zero-byte message moves round robin like any other */
+		/* A zero-byte message moves round robin like any other */
 		unsigned int rr = f.rr_counter;
 		bad += first_rail(&f, 0) != static_cast<int>(rr);
 		bad += f.rr_counter != (rr + 1) % 2;
-		ofi_log_function = saved_logger;
 		CHECK(bad == 0);
-		CHECK(warn_count == 2);
 	}
 
-	/* No profiler requested: the same fallback logs once at INFO, never WARN */
-	{
-		unsetenv("OFI_PROFILER_PLUGIN");
-		saved_logger = ofi_log_function;
-		ofi_log_function = counting_logger;
-		warn_count = info_count = 0;
-		nccl_net_ofi_inflight_requests_scheduler f(2, nullptr);
-		int bad = 0;
-		for (int i = 0; i < 6; i++) {
-			bad += first_rail(&f, 16) != i % 2;
-		}
-		ofi_log_function = saved_logger;
-		CHECK(bad == 0);
-		CHECK(warn_count == 0);
-		CHECK(info_count == 1);
-	}
-
-	/* Fallback round robin: a sequence of zero-byte messages alternates the rails */
+	/* Plain round robin: a sequence of zero-byte messages alternates the rails */
 	for (int n = 2; n <= MAX_RAILS; n += 2) {
 		nccl_net_ofi_inflight_requests_scheduler s(n, nullptr);
 		for (int i = 0; i < 4 * n; i++) {

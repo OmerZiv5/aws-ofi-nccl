@@ -6824,8 +6824,7 @@ nccl_net_ofi_rdma_ep_t::nccl_net_ofi_rdma_ep_t(std::shared_ptr<nccl_net_ofi_rdma
 	   * (e.g. its round-robin position) cannot alias with the other.  The
 	   * control scheduler spans the control rails (see num_control_rails
 	   * below). */
-	  ctrl_scheduler(ofi_nccl_rdma_rr_ctrl_msg() ? domain_arg->num_rails : 1,
-			 inflight),
+	  ctrl_scheduler(ofi_nccl_rdma_rr_ctrl_msg() ? domain_arg->num_rails : 1, nullptr),
 	  data_scheduler(domain_arg->num_rails, inflight)
 {
 	int ret = 0;

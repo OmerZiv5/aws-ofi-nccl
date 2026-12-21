@@ -1863,7 +1863,8 @@ public:
 
 	/* Inflight-requests rail schedulers: one for control messages (spanning
 	 * the control rails) and one for data messages (including eager data).
-	 * The data scheduler reads `inflight'.  A schedule must be released to
+	 * The data scheduler reads `inflight'; the control scheduler is a plain
+	 * round robin over the control rails.  A schedule must be released to
 	 * the scheduler that created it.  Neither has a lock: every
 	 * get_schedule() and release_schedule() call runs with ep_lock held. */
 	nccl_net_ofi_inflight_requests_scheduler ctrl_scheduler;
