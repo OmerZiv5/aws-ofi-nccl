@@ -81,13 +81,12 @@ nccl_net_ofi_scheduler::~nccl_net_ofi_scheduler()
 }
 
 nccl_net_ofi_inflight_requests_scheduler::nccl_net_ofi_inflight_requests_scheduler(
-	int num_rails, int dev_id_arg, nccl_net_ofi_inflight_query_fn_t query_arg)
+	int num_rails, const nccl_ofi_inflight_counter *counters_arg)
 	: nccl_net_ofi_scheduler(num_rails),
 	  rr_counter(0),
 	  min_stripe_size(ofi_nccl_min_stripe_size()),
 	  warned_unavailable(false),
-	  dev_id(dev_id_arg),
-	  query(query_arg)
+	  counters(counters_arg)
 {
 }
 
@@ -101,16 +100,13 @@ int nccl_net_ofi_inflight_requests_scheduler::pick_rail(int num_rails, size_t si
 	const int rr_start = static_cast<int>(this->rr_counter % num_rails);
 	int best = rr_start;
 	uint64_t best_count = 0, best_bytes = 0;
-	bool have_data = this->query != nullptr;
+	bool have_data = this->counters != nullptr;
 	bool tied = false;
 
 	for (int i = 0; have_data && i < num_rails; i++) {
 		const int r = (rr_start + i) % num_rails;
-		uint64_t bytes = 0, count = 0;
-		if (!this->query(this->dev_id, static_cast<uint16_t>(r), &bytes, &count)) {
-			have_data = false;
-			break;
-		}
+		const uint64_t bytes = this->counters[r].bytes;
+		const uint64_t count = this->counters[r].count;
 		if (i == 0) {
 			best_count = count;
 			best_bytes = bytes;
@@ -133,16 +129,13 @@ int nccl_net_ofi_inflight_requests_scheduler::pick_rail(int num_rails, size_t si
 			const char *plugin = getenv("OFI_PROFILER_PLUGIN");
 			if (plugin != nullptr && plugin[0] != '\0') {
 				/* The user asked for a profiler, but it delivers no data */
-				NCCL_OFI_WARN("Inflight-requests scheduler: per-rail inflight "
-					      "data is unavailable (device %d) although "
-					      "OFI_PROFILER_PLUGIN is set, using round robin.",
-					      this->dev_id);
+				NCCL_OFI_WARN("Inflight-requests scheduler: per-rail inflight data is "
+					      "unavailable although OFI_PROFILER_PLUGIN is set, using "
+					      "round robin.");
 			} else {
 				NCCL_OFI_INFO(NCCL_NET,
-					      "Inflight-requests scheduler: per-rail inflight "
-					      "data is unavailable (device %d), using round "
-					      "robin.",
-					      this->dev_id);
+					      "Inflight-requests scheduler: per-rail inflight data is "
+					      "unavailable, using round robin.");
 			}
 		}
 	}

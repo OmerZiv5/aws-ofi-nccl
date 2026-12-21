@@ -85,23 +85,13 @@ public:
 };
 
 /*
- * @brief	Query of the inflight bytes and requests of one rail
- *
- * Same signature as nccl_ofi_inflight_query().  Returns false when no
- * data is available for the rail.
- */
-typedef bool (*nccl_net_ofi_inflight_query_fn_t)(int dev_id,
-						 uint16_t rail_id,
-						 uint64_t *inflight_bytes,
-						 uint64_t *inflight_count);
-
-/*
  * @brief	The inflight-requests scheduler
  *
- * Reads the inflight requests and bytes of each rail of device `dev_id'
- * from a query function, by default nccl_ofi_inflight_query().  The RDMA
- * code path maintains that data itself; it does not depend on a profiler
- * plugin.
+ * Reads the inflight requests and bytes of each rail from an array of
+ * nccl_ofi_inflight_counter, one entry per rail.  The array belongs to the
+ * endpoint that owns the scheduler; the RDMA code path maintains it itself
+ * (no profiler plugin needed).  The scheduler and all writers of the array
+ * are serialized by the same lock (see get_schedule()).
  *
  * The first rail of a message is chosen by:
  *  1. fewest inflight requests,
@@ -117,8 +107,8 @@ typedef bool (*nccl_net_ofi_inflight_query_fn_t)(int dev_id,
  * order); the first stripe goes to the chosen rail and the others
  * follow in rail order.
  *
- * If the query fails for any rail, that decision falls back to pure round
- * robin and a message is printed once per scheduler: INFO by default, WARN when
+ * Without a counter array (nullptr) every decision is pure round robin and a
+ * message is printed once per scheduler: INFO by default, WARN when
  * OFI_PROFILER_PLUGIN is set.
  */
 class nccl_net_ofi_inflight_requests_scheduler : public nccl_net_ofi_scheduler {
@@ -128,23 +118,21 @@ public:
 	 *
 	 * @param	num_rails
 	 *		Number of rails
-	 * @param	dev_id
-	 *		Device id passed to the query function
-	 * @param	query
-	 *		Source of the per-rail inflight data
+	 * @param	counters
+	 *		Inflight data of the `num_rails' rails, or nullptr for
+	 *		round robin. Must outlive the scheduler.
 	 */
-	nccl_net_ofi_inflight_requests_scheduler(
-		int num_rails,
-		int dev_id,
-		nccl_net_ofi_inflight_query_fn_t query = nccl_ofi_inflight_query);
+	nccl_net_ofi_inflight_requests_scheduler(int num_rails,
+						 const nccl_ofi_inflight_counter *counters);
 
 	/*
 	 * @brief	Create schedule for a message
 	 *
-	 *		The caller must ensure serialized access; the scheduler has
-	 *		no lock of its own.  In the RDMA protocol every
-	 *		get_schedule() and release_schedule() call runs with the
-	 *		endpoint's ep_lock held.
+	 *		The caller must ensure serialized access, also with the
+	 *		writers of the counter array; the scheduler has no lock of
+	 *		its own.  In the RDMA protocol every get_schedule() and
+	 *		release_schedule() call, and every update of the
+	 *		endpoint's counters, runs with the endpoint's ep_lock held.
 	 *
 	 * @return	schedule, on success
 	 *		NULL, on others
@@ -162,8 +150,7 @@ private:
 	/* First rail of a message split into `num_stripes' stripes */
 	int pick_rail(int num_rails, size_t size, int num_stripes);
 
-	int dev_id;
-	nccl_net_ofi_inflight_query_fn_t query;
+	const nccl_ofi_inflight_counter *counters;
 };
 
 #endif // End NCCL_OFI_SCHEDULER_H_

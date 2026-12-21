@@ -1853,12 +1853,19 @@ public:
 	 */
 	nccl_ofi_connection_manager *cm = nullptr;
 
+	/* Inflight data (bytes and requests) of each rail of this endpoint.
+	 * Plain integers: added when a data or eager send is posted, subtracted
+	 * when its completion is handled, and read by data_scheduler. All of
+	 * these run with ep_lock held (the completion queues are per
+	 * endpoint), so no atomics are needed. Declared before the schedulers
+	 * that point to it. */
+	nccl_ofi_inflight_counter inflight[MAX_NUM_RAILS] = {};
+
 	/* Inflight-requests rail schedulers: one for control messages (spanning
 	 * the control rails) and one for data messages (including eager data).
-	 * Both read the device's per-rail inflight data from the profiler
-	 * interface.  A schedule must be released to the scheduler that created
-	 * it.  Neither has a lock: every get_schedule() and release_schedule()
-	 * call runs with ep_lock held. */
+	 * The data scheduler reads `inflight'.  A schedule must be released to
+	 * the scheduler that created it.  Neither has a lock: every
+	 * get_schedule() and release_schedule() call runs with ep_lock held. */
 	nccl_net_ofi_inflight_requests_scheduler ctrl_scheduler;
 	nccl_net_ofi_inflight_requests_scheduler data_scheduler;
 

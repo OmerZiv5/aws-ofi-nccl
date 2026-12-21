@@ -2402,7 +2402,8 @@ int rdma_send_req::post_eager(nccl_net_ofi_rdma_send_comm *s_comm,
 		NCCL_OFI_WARN("fi_sendmsg (eager) failed; RC: %zd, Error: %s",
 			      rc, fi_strerror(-rc));
 	} else if (rc == 0) {
-		nccl_ofi_inflight_add(this->dev_id, rail_id, xfer_info->msg_size);
+		nccl_ofi_inflight_add(&s_comm->get_ep()->inflight[rail_id],
+				     xfer_info->msg_size);
 		NCCL_OFI_TRACE_EAGER_SEND_START(this->dev_id, rail_id, xfer_info->msg_size,
 						this->comm, this->msg_seq_num, this);
 	}
@@ -2469,7 +2470,8 @@ int rdma_send_req::post()
 				      this->no_target_completion ? "fi_write" : "fi_writedata",
 				      ret, fi_strerror(-ret));
 		} else if (ret == 0) {
-			nccl_ofi_inflight_add(this->dev_id, rail_id, xfer_info->msg_size);
+			nccl_ofi_inflight_add(&s_comm->get_ep()->inflight[rail_id],
+					     xfer_info->msg_size);
 			NCCL_OFI_TRACE_SEND_WRITE_SEG_START(this->dev_id, rail_id, xfer_info->msg_size,
 							    this->comm, this->msg_seq_num, this);
 		}
@@ -2797,25 +2799,31 @@ int rdma_eager_copy_req::post()
 /*
  * Account for the completion of the segment of `req' sent on `rail_id'. The
  * segment size is the one added to the inflight counters when it was posted.
+ * The completion queues are per endpoint, so `ep' (whose ep_lock the caller
+ * holds) is the endpoint that posted the segment and owns its counters.
  */
-static inline void inflight_sub_segment(const rdma_send_req *req, uint16_t rail_id)
+static inline void inflight_sub_segment(nccl_net_ofi_ep_t &ep, const rdma_send_req *req,
+					uint16_t rail_id)
 {
 	const nccl_net_ofi_schedule_t *sched = req->schedule;
+	nccl_net_ofi_rdma_ep_t &rdma_ep = static_cast<nccl_net_ofi_rdma_ep_t &>(ep);
+	assert(&rdma_ep == req->get_send_comm()->get_ep());
 	for (size_t i = 0; i < sched->num_xfer_infos; i++) {
 		if (sched->rail_xfer_infos[i].rail_id == rail_id) {
-			nccl_ofi_inflight_sub(req->dev_id, rail_id, sched->rail_xfer_infos[i].msg_size);
+			nccl_ofi_inflight_sub(&rdma_ep.inflight[rail_id],
+					      sched->rail_xfer_infos[i].msg_size);
 			return;
 		}
 	}
 }
 
-int rdma_send_req::handle_completion([[maybe_unused]] nccl_net_ofi_ep_t &ep,
+int rdma_send_req::handle_completion(nccl_net_ofi_ep_t &ep,
 				uint64_t comp_flags, uint16_t rail_id)
 {
 
 	if (comp_flags & FI_SEND) {
 		/* Eager message send completion */
-		inflight_sub_segment(this, rail_id);
+		inflight_sub_segment(ep, this, rail_id);
 		NCCL_OFI_TRACE_EAGER_SEND_COMPLETE(this->dev_id, rail_id, this->comm, this->msg_seq_num, this);
 		assert(this->eager);
 		/* Return eager header buffer to freelist */
@@ -2829,7 +2837,7 @@ int rdma_send_req::handle_completion([[maybe_unused]] nccl_net_ofi_ep_t &ep,
 
 	if (comp_flags & FI_WRITE) {
 		/* Local-initiated write of send operation is complete */
-		inflight_sub_segment(this, rail_id);
+		inflight_sub_segment(ep, this, rail_id);
 		NCCL_OFI_TRACE_SEND_WRITE_SEG_COMPLETE(this->dev_id, rail_id, this->comm, this->msg_seq_num, this);
 		return inc_req_completion(this, 0, this->total_num_compls);
 	}
@@ -6817,8 +6825,8 @@ nccl_net_ofi_rdma_ep_t::nccl_net_ofi_rdma_ep_t(std::shared_ptr<nccl_net_ofi_rdma
 	   * control scheduler spans the control rails (see num_control_rails
 	   * below). */
 	  ctrl_scheduler(ofi_nccl_rdma_rr_ctrl_msg() ? domain_arg->num_rails : 1,
-			 domain_arg->rdma_domain_get_device()->dev_id),
-	  data_scheduler(domain_arg->num_rails, domain_arg->rdma_domain_get_device()->dev_id)
+			 inflight),
+	  data_scheduler(domain_arg->num_rails, inflight)
 {
 	int ret = 0;
 	nccl_net_ofi_rdma_device_t *device = domain_arg->rdma_domain_get_device();

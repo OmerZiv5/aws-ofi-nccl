@@ -4,6 +4,7 @@
 
 #include "config.h"
 
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -11,77 +12,67 @@
 #include "nccl_ofi_assert.h"
 #include "nccl_ofi_inflight.h"
 
-static const uint32_t num_devices = 2;
 static const uint32_t num_rails = 4;
 static const size_t num_threads = 8;
 static const size_t num_iters = 10000;
 
-static void query_check(int dev_id, uint16_t rail_id, uint64_t bytes, uint64_t count)
+/* Stand-in for an endpoint: its counters and the lock that protects them */
+struct fake_ep {
+	std::mutex ep_lock;
+	nccl_ofi_inflight_counter counters[num_rails] = {};
+};
+
+static void check(const nccl_ofi_inflight_counter &c, uint64_t bytes, uint64_t count)
 {
-	uint64_t b = 0, c = 0;
-	assert_always(nccl_ofi_inflight_query(dev_id, rail_id, &b, &c));
-	assert_always(b == bytes);
-	assert_always(c == count);
+	assert_always(c.bytes == bytes);
+	assert_always(c.count == count);
 }
 
-static void add_sub_task(int dev_id, uint16_t rail_id)
+/* A thread of an endpoint: counters are only touched with ep_lock held */
+static void add_sub_task(fake_ep *ep, uint16_t rail_id)
 {
 	for (size_t i = 0; i < num_iters; i++) {
-		nccl_ofi_inflight_add(dev_id, rail_id, 100);
-		nccl_ofi_inflight_add(dev_id, rail_id, 20);
-		nccl_ofi_inflight_sub(dev_id, rail_id, 100);
+		std::lock_guard<std::mutex> lock(ep->ep_lock);
+		nccl_ofi_inflight_add(&ep->counters[rail_id], 100);
+		nccl_ofi_inflight_add(&ep->counters[rail_id], 20);
+		nccl_ofi_inflight_sub(&ep->counters[rail_id], 100);
 	}
 }
 
 static void single_thread_test()
 {
-	uint64_t b = 0, c = 0;
+	fake_ep ep;
 
-	/* Not enabled: no data, add and sub do nothing */
-	assert_always(!nccl_ofi_inflight_query(0, 0, &b, &c));
-	nccl_ofi_inflight_add(0, 0, 1);
-	nccl_ofi_inflight_sub(0, 0, 1);
-
-	assert_always(nccl_ofi_inflight_alloc(num_devices, num_rails) == 0);
-	for (uint32_t d = 0; d < num_devices; d++) {
-		for (uint16_t r = 0; r < num_rails; r++) {
-			query_check(d, r, 0, 0);
-		}
+	for (uint16_t r = 0; r < num_rails; r++) {
+		check(ep.counters[r], 0, 0);
 	}
 
-	nccl_ofi_inflight_add(1, 2, 4096);
-	nccl_ofi_inflight_add(1, 2, 8192);
-	query_check(1, 2, 12288, 2);
-	/* Other rails and devices are not touched */
-	query_check(0, 2, 0, 0);
-	query_check(1, 1, 0, 0);
-	query_check(1, 3, 0, 0);
+	nccl_ofi_inflight_add(&ep.counters[2], 4096);
+	nccl_ofi_inflight_add(&ep.counters[2], 8192);
+	check(ep.counters[2], 12288, 2);
+	/* Other rails are not touched */
+	check(ep.counters[0], 0, 0);
+	check(ep.counters[1], 0, 0);
+	check(ep.counters[3], 0, 0);
 
-	nccl_ofi_inflight_sub(1, 2, 4096);
-	query_check(1, 2, 8192, 1);
-	nccl_ofi_inflight_sub(1, 2, 8192);
-	query_check(1, 2, 0, 0);
-
-	/* Out of range */
-	assert_always(!nccl_ofi_inflight_query(num_devices, 0, &b, &c));
-	assert_always(!nccl_ofi_inflight_query(0, num_rails, &b, &c));
-	assert_always(!nccl_ofi_inflight_query(-1, 0, &b, &c));
-
-	nccl_ofi_inflight_fini();
-	assert_always(!nccl_ofi_inflight_query(1, 2, &b, &c));
+	nccl_ofi_inflight_sub(&ep.counters[2], 4096);
+	check(ep.counters[2], 8192, 1);
+	nccl_ofi_inflight_sub(&ep.counters[2], 8192);
+	check(ep.counters[2], 0, 0);
 }
 
+/* Threads sharing an endpoint serialize on its lock; endpoints are independent */
 static void multi_thread_test()
 {
-	assert_always(nccl_ofi_inflight_alloc(num_devices, num_rails) == 0);
+	fake_ep ep_a;
+	fake_ep ep_b;
 
-	/* Half of the threads share rail (0, 0), the others rail (1, 3) */
 	std::vector<std::thread> threads;
 	for (size_t i = 0; i < num_threads; i++) {
 		if (i % 2 == 0) {
-			threads.emplace_back(add_sub_task, 0, 0);
+			threads.emplace_back(add_sub_task, &ep_a, 0);
 		} else {
-			threads.emplace_back(add_sub_task, 1, 3);
+			threads.emplace_back(add_sub_task, &ep_b, 3);
 		}
 	}
 	for (auto &t : threads) {
@@ -90,11 +81,10 @@ static void multi_thread_test()
 
 	/* Each iteration leaves 20 bytes and one request inflight */
 	const uint64_t expected = (num_threads / 2) * num_iters;
-	query_check(0, 0, expected * 20, expected);
-	query_check(1, 3, expected * 20, expected);
-	query_check(0, 1, 0, 0);
-
-	nccl_ofi_inflight_fini();
+	check(ep_a.counters[0], expected * 20, expected);
+	check(ep_b.counters[3], expected * 20, expected);
+	check(ep_a.counters[3], 0, 0);
+	check(ep_b.counters[0], 0, 0);
 }
 
 int main(int argc, char *argv[])

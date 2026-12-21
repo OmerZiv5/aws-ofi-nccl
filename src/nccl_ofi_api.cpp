@@ -9,7 +9,6 @@
 
 #include "nccl_ofi.h"
 #include "nccl_ofi_api.h"
-#include "nccl_ofi_inflight.h"
 #include "nccl_ofi_param.h"
 #include "stats/histogram.h"
 #include "tracing_impl/nccl_ofi_profiling.h"
@@ -89,7 +88,6 @@ ncclResult_t nccl_net_ofi_init(ncclDebugLogger_t logFunction)
 	}
 
 	if (ret == 0) {
-		nccl_ofi_inflight_init();
 		nccl_ofi_prof_initialize();
 	}
 
@@ -105,7 +103,6 @@ ncclResult_t nccl_net_ofi_fini()
 		ret = check_return(ncclSystemError);
 	} else {
 		nccl_ofi_prof_terminate();
-		nccl_ofi_inflight_fini();
 		print_all_histograms();
 		delete plugin;
 		plugin = NULL;

@@ -5,80 +5,51 @@
 #ifndef NCCL_OFI_INFLIGHT_H_
 #define NCCL_OFI_INFLIGHT_H_
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
 /**
- * @brief	Inflight bytes and requests of one (device, rail)
+ * @brief	Inflight bytes and requests of one rail of an endpoint
  *
- * Padded to a cache line so that rails updated by different threads do not
- * share one.
+ * The counters are plain integers, not atomics. Each endpoint owns one array
+ * of them (one entry per rail) and every writer and reader of that array
+ * holds the endpoint's ep_lock:
+ *
+ *  - add: posting a data (or eager) send, from send() and from the
+ *    pending-request retry, both under ep_lock;
+ *  - sub: the completion handler of that send, run by ofi_process_cq() of
+ *    the same endpoint (completion queues are per endpoint), under ep_lock;
+ *  - read: nccl_net_ofi_inflight_requests_scheduler::get_schedule(), under
+ *    ep_lock.
+ *
+ * The counters must never be shared by endpoints with different locks.
  */
-struct alignas(64) nccl_ofi_inflight_counter {
-	std::atomic<uint64_t> bytes;
-	std::atomic<uint64_t> count;
+struct nccl_ofi_inflight_counter {
+	uint64_t bytes;
+	uint64_t count;
 };
-
-/* Counters of all (device, rail) pairs, indexed by dev_id * rails + rail_id.
- * nullptr while the counters are not enabled. */
-extern nccl_ofi_inflight_counter *nccl_ofi_inflight_counters;
-extern uint32_t nccl_ofi_inflight_rails_per_device;
-
-/**
- * @brief	Allocate the counters of all devices of the plugin
- *
- * Used by the inflight-requests scheduler. Independent of the profiler
- * plugin. Does nothing for protocols other than RDMA. On allocation
- * failure the counters stay disabled and nccl_ofi_inflight_query() fails.
- */
-void nccl_ofi_inflight_init();
-
-/**
- * @brief	Allocate the counters of `num_devices' x `rails_per_device' rails
- */
-int nccl_ofi_inflight_alloc(uint32_t num_devices, uint32_t rails_per_device);
-
-/**
- * @brief	Free the counters
- */
-void nccl_ofi_inflight_fini();
 
 /**
  * @brief	Account for a posted transfer of `size' bytes on a rail
+ *
+ * The caller holds the lock of the endpoint that owns `counter'.
  */
-static inline void nccl_ofi_inflight_add(int dev_id, uint16_t rail_id, size_t size)
+static inline void nccl_ofi_inflight_add(nccl_ofi_inflight_counter *counter, size_t size)
 {
-	nccl_ofi_inflight_counter *c = nccl_ofi_inflight_counters;
-	if (OFI_LIKELY(c != nullptr)) {
-		c += dev_id * nccl_ofi_inflight_rails_per_device + rail_id;
-		c->bytes.fetch_add(size, std::memory_order_relaxed);
-		c->count.fetch_add(1, std::memory_order_relaxed);
-	}
+	counter->bytes += size;
+	counter->count++;
 }
 
 /**
  * @brief	Account for the completion of a transfer posted with
  *		nccl_ofi_inflight_add() with the same `size'
- */
-static inline void nccl_ofi_inflight_sub(int dev_id, uint16_t rail_id, size_t size)
-{
-	nccl_ofi_inflight_counter *c = nccl_ofi_inflight_counters;
-	if (OFI_LIKELY(c != nullptr)) {
-		c += dev_id * nccl_ofi_inflight_rails_per_device + rail_id;
-		c->bytes.fetch_sub(size, std::memory_order_relaxed);
-		c->count.fetch_sub(1, std::memory_order_relaxed);
-	}
-}
-
-/**
- * @brief	Query the inflight bytes and requests of a rail
  *
- * @return	true on success, false when no data is available for the rail
+ * The caller holds the lock of the endpoint that owns `counter'.
  */
-bool nccl_ofi_inflight_query(int dev_id,
-			     uint16_t rail_id,
-			     uint64_t *inflight_bytes,
-			     uint64_t *inflight_count);
+static inline void nccl_ofi_inflight_sub(nccl_ofi_inflight_counter *counter, size_t size)
+{
+	counter->bytes -= size;
+	counter->count--;
+}
 
 #endif // End NCCL_OFI_INFLIGHT_H_

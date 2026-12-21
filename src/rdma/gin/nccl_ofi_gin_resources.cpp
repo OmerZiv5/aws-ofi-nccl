@@ -59,8 +59,8 @@ nccl_ofi_rdma_gin_ep_t::nccl_ofi_rdma_gin_ep_t(nccl_net_ofi_domain_t &domain_arg
 	for (uint16_t r = 0; r < this->num_rails; r++) {
 		rails.emplace_back(r, domain);
 	}
-	this->scheduler = new nccl_net_ofi_inflight_requests_scheduler(
-		this->num_rails, domain.get_device()->dev_id);
+	/* GIN keeps no per-rail inflight counters: the scheduler rotates over the rails */
+	this->scheduler = new nccl_net_ofi_inflight_requests_scheduler(this->num_rails, nullptr);
 }
 
 nccl_ofi_rdma_gin_ep_t::~nccl_ofi_rdma_gin_ep_t()
@@ -280,7 +280,7 @@ int nccl_ofi_rdma_gin_ep_t::reg_mr(nccl_ofi_mr_ckey_ref ckey, int type,
 			      domain.filter_mr_flags(opt_mr_flags));
 	if (OFI_UNLIKELY(ret != 0)) {
 		NCCL_OFI_WARN("Could not set registration request attributes, dev: %d",
-			      domain.get_device()->dev_id);
+			      nullptr);
 		return ret;
 	}
 
