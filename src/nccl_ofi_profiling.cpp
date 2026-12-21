@@ -14,6 +14,7 @@
 #include "tracing_impl/nccl_ofi_profiler_v1.h"
 #include "tracing_impl/nccl_ofi_profiling.h"
 
+std::atomic<bool> nccl_ofi_prof_active{false};
 static void *profiler_lib = nullptr;
 static nccl_ofi_profiler_v1_t *nccl_ofi_profiler_v1 = nullptr;
 static uint64_t profiler_events = 0;
@@ -173,10 +174,12 @@ void nccl_ofi_prof_initialize()
 	/* Get local rank once now and save profiler pointer */
 	local_rank = profiler->get_local_rank();
 	nccl_ofi_profiler_v1 = profiler;
+	nccl_ofi_prof_active.store(true, std::memory_order_relaxed);
 }
 
 void nccl_ofi_prof_terminate()
 {
+	nccl_ofi_prof_active.store(false, std::memory_order_relaxed);
 	if (nccl_ofi_profiler_v1 != nullptr) {
 		nccl_ofi_profiler_v1->term();
 		nccl_ofi_profiler_v1 = nullptr;
