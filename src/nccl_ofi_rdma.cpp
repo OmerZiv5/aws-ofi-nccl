@@ -1367,9 +1367,16 @@ int nccl_net_ofi_rdma_context::handle_error_entry(nccl_net_ofi_ep_t &ep,
 		/* A rx buffer receive failed -- this is an internal error so bail out */
 		NCCL_OFI_WARN("Fatal: rx buffer recv completed with error");
 	} else {
-		/* A failed data or eager segment is no longer inflight */
-		if (req->get_type() == NCCL_OFI_RDMA_SEND &&
-		    (err_entry->flags & (FI_SEND | FI_WRITE))) {
+		/*
+		 * A failed data or eager segment is no longer inflight. The
+		 * only operations posted with a send request's context are
+		 * its data writes and its eager send, and each is counted when
+		 * its post succeeds. Libfabric reports one completion per
+		 * posted operation, either normal or error, so this subtracts
+		 * exactly once per counted segment. Do not test
+		 * err_entry->flags: providers need not set it on errors.
+		 */
+		if (req->get_type() == NCCL_OFI_RDMA_SEND) {
 			inflight_sub_segment(ep, static_cast<rdma_send_req *>(req), rail_id);
 		}
 
