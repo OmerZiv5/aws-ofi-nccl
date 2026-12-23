@@ -562,7 +562,8 @@ static inline int update_send_data_from_remote(nccl_net_ofi_rdma_send_comm *s_co
 	assert(ep != NULL);
 
 	nccl_net_ofi_rdma_device_t *device = ep->rdma_endpoint_get_device();
-	nccl_net_ofi_scheduler &scheduler = ep->scheduler;
+	/* Caller (send()) holds ep_lock */
+	nccl_net_ofi_scheduler &scheduler = ep->data_scheduler;
 
 	rdma_send_req *send_data = static_cast<rdma_send_req *>(req);
 	uint16_t slot = req->msg_seq_num % NCCL_OFI_CTRL_MAILBOX_SIZE;
@@ -1309,12 +1310,46 @@ static inline int rdma_process_completions(nccl_net_ofi_rdma_ep_t &ep,
 
 
 /*
+ * Count a segment of `size' bytes that was posted on `rail_id' of `s_comm'.
+ *
+ * The callers (post() of a send request) run with ep_lock held. They are not
+ * annotated with REQUIRES, so the analysis is off for this accessor.
+ */
+static inline void inflight_add_segment(nccl_net_ofi_rdma_send_comm *s_comm, uint16_t rail_id,
+					size_t size) NO_THREAD_SAFETY_ANALYSIS
+{
+	nccl_ofi_inflight_add(&s_comm->get_ep()->inflight[rail_id], size);
+}
+
+/*
+ * Account for the end of the segment of `req' sent on `rail_id', by a
+ * completion or an error completion. The segment size is the one added to the
+ * inflight counters when it was posted. The completion queues are per
+ * endpoint, so `ep' (whose ep_lock the caller holds) is the endpoint that
+ * posted the segment and owns its counters.
+ */
+static inline void inflight_sub_segment(nccl_net_ofi_ep_t &ep, const rdma_send_req *req,
+					uint16_t rail_id) NO_THREAD_SAFETY_ANALYSIS
+{
+	const nccl_net_ofi_schedule_t *sched = req->schedule;
+	nccl_net_ofi_rdma_ep_t &rdma_ep = static_cast<nccl_net_ofi_rdma_ep_t &>(ep);
+	assert(&rdma_ep == req->get_send_comm()->get_ep());
+	for (size_t i = 0; i < sched->num_xfer_infos; i++) {
+		if (sched->rail_xfer_infos[i].rail_id == rail_id) {
+			nccl_ofi_inflight_sub(&rdma_ep.inflight[rail_id],
+					      sched->rail_xfer_infos[i].msg_size);
+			return;
+		}
+	}
+}
+
+/*
  * @brief	Process error completion entries from the CQ error queue
  *
  * @return	0, on success
  *		error, on others
  */
-int nccl_net_ofi_rdma_context::handle_error_entry([[maybe_unused]] nccl_net_ofi_ep_t &ep,
+int nccl_net_ofi_rdma_context::handle_error_entry(nccl_net_ofi_ep_t &ep,
 						  struct fid_cq *cq,
 						  struct fi_cq_err_entry *err_entry,
 						  uint16_t rail_id)
@@ -1332,6 +1367,12 @@ int nccl_net_ofi_rdma_context::handle_error_entry([[maybe_unused]] nccl_net_ofi_
 		/* A rx buffer receive failed -- this is an internal error so bail out */
 		NCCL_OFI_WARN("Fatal: rx buffer recv completed with error");
 	} else {
+		/* A failed data or eager segment is no longer inflight */
+		if (req->get_type() == NCCL_OFI_RDMA_SEND &&
+		    (err_entry->flags & (FI_SEND | FI_WRITE))) {
+			inflight_sub_segment(ep, static_cast<rdma_send_req *>(req), rail_id);
+		}
+
 		/* Move user-facing request to error state */
 		set_request_state_to_error(req);
 	}
@@ -1654,7 +1695,7 @@ int rdma_send_req::free(bool dec_inflight_reqs)
 	if (this->schedule) {
 		nccl_net_ofi_rdma_ep_t *ep = (nccl_net_ofi_rdma_ep_t *)s_comm->ep.get();
 		assert(ep != NULL);
-		ep->scheduler.release_schedule(this->schedule);
+		ep->data_scheduler.release_schedule(this->schedule);
 		this->schedule = NULL;
 	}
 
@@ -1727,7 +1768,7 @@ int rdma_send_close_req::free(bool dec_inflight_reqs)
 	if (this->ctrl_schedule) {
 		nccl_net_ofi_rdma_ep_t *ep = (nccl_net_ofi_rdma_ep_t *)r_comm->ep.get();
 		assert(ep != NULL);
-		ep->scheduler.release_schedule(this->ctrl_schedule);
+		ep->ctrl_scheduler.release_schedule(this->ctrl_schedule);
 		this->ctrl_schedule = NULL;
 	}
 
@@ -2392,6 +2433,7 @@ int rdma_send_req::post_eager(nccl_net_ofi_rdma_send_comm *s_comm,
 		NCCL_OFI_WARN("fi_sendmsg (eager) failed; RC: %zd, Error: %s",
 			      rc, fi_strerror(-rc));
 	} else if (rc == 0) {
+		inflight_add_segment(s_comm, rail_id, xfer_info->msg_size);
 		NCCL_OFI_TRACE_EAGER_SEND_START(this->dev_id, rail_id, xfer_info->msg_size,
 						this->comm, this->msg_seq_num, this);
 	}
@@ -2454,6 +2496,7 @@ int rdma_send_req::post()
 				      this->no_target_completion ? "fi_write" : "fi_writedata",
 				      ret, fi_strerror(-ret));
 		} else if (ret == 0) {
+			inflight_add_segment(s_comm, rail_id, xfer_info->msg_size);
 			NCCL_OFI_TRACE_SEND_WRITE_SEG_START(this->dev_id, rail_id, xfer_info->msg_size,
 							    this->comm, this->msg_seq_num, this);
 		}
@@ -2542,7 +2585,8 @@ int rdma_recv_req::post()
 	 * populated entries (num_recvs * 64 bytes). */
 	nccl_net_ofi_rdma_recv_comm *r_comm = this->get_recv_comm();
 	nccl_net_ofi_rdma_ep_t *ep = (nccl_net_ofi_rdma_ep_t *)r_comm->ep.get();
-	nccl_net_ofi_scheduler &scheduler = ep->scheduler;
+	/* Callers (recv() and the pending-queue retry) hold ep_lock */
+	nccl_net_ofi_scheduler &scheduler = ep->ctrl_scheduler;
 	uint16_t rail_id;
 	uint16_t slot = this->msg_seq_num % NCCL_OFI_CTRL_MAILBOX_SIZE;
 	size_t ctrl_msg_len = r_comm->ctrl_mailbox[slot].entries[0].num_recvs
@@ -2774,12 +2818,13 @@ int rdma_eager_copy_req::post()
  * a warning and return -EINVAL.
  */
 
-int rdma_send_req::handle_completion([[maybe_unused]] nccl_net_ofi_ep_t &ep,
+int rdma_send_req::handle_completion(nccl_net_ofi_ep_t &ep,
 				uint64_t comp_flags, uint16_t rail_id)
 {
 
 	if (comp_flags & FI_SEND) {
 		/* Eager message send completion */
+		inflight_sub_segment(ep, this, rail_id);
 		NCCL_OFI_TRACE_EAGER_SEND_COMPLETE(this->dev_id, rail_id, this->comm, this->msg_seq_num, this);
 		assert(this->eager);
 		/* Return eager header buffer to freelist */
@@ -2793,6 +2838,7 @@ int rdma_send_req::handle_completion([[maybe_unused]] nccl_net_ofi_ep_t &ep,
 
 	if (comp_flags & FI_WRITE) {
 		/* Local-initiated write of send operation is complete */
+		inflight_sub_segment(ep, this, rail_id);
 		NCCL_OFI_TRACE_SEND_WRITE_SEG_COMPLETE(this->dev_id, rail_id, this->comm, this->msg_seq_num, this);
 		return inc_req_completion(this, 0, this->total_num_compls);
 	}
@@ -5383,7 +5429,8 @@ static int alloc_rdma_send_req(nccl_net_ofi_rdma_send_comm *s_comm,
 {
 	nccl_net_ofi_rdma_ep_t *ep = (nccl_net_ofi_rdma_ep_t *)s_comm->ep.get();
 	nccl_net_ofi_rdma_device_t *device = ep->rdma_endpoint_get_device();
-	nccl_net_ofi_scheduler &scheduler = ep->scheduler;
+	/* Caller (send()) holds ep_lock */
+	nccl_net_ofi_scheduler &scheduler = ep->data_scheduler;
 	*ret_req = NULL;
 
 	/* Allocate NCCL OFI request */
@@ -6752,7 +6799,12 @@ nccl_net_ofi_rdma_ep_t::nccl_net_ofi_rdma_ep_t(std::shared_ptr<nccl_net_ofi_rdma
 			  ofi_nccl_rdma_min_posted_control_buffers(), 16, 0,
 			  rdma_fl_req_entry_init, rdma_fl_req_entry_fini,
 			  "Rx Buffer Requests", rx_freelist_leak_detection),
-	  scheduler(domain_arg->num_rails)
+	  /* Separate control and data schedulers, so that the state of one
+	   * (e.g. its round-robin position) cannot alias with the other.  The
+	   * control scheduler spans the control rails (see num_control_rails
+	   * below). */
+	  ctrl_scheduler(ofi_nccl_rdma_rr_ctrl_msg() ? domain_arg->num_rails : 1, nullptr),
+	  data_scheduler(domain_arg->num_rails, inflight)
 {
 	int ret = 0;
 	nccl_net_ofi_rdma_device_t *device = domain_arg->rdma_domain_get_device();

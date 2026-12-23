@@ -19,6 +19,7 @@
 #include "nccl_ofi_ep_addr_list.h"
 #include "nccl_ofi_freelist.h"
 #include "nccl_ofi_idpool.h"
+#include "nccl_ofi_inflight.h"
 #include "nccl_ofi_log.h"
 #include "nccl_ofi_msgbuff.h"
 #include "nccl_ofi_dlist.h"
@@ -1832,8 +1833,22 @@ public:
 	 */
 	nccl_ofi_connection_manager *cm = nullptr;
 
-	/* Message scheduler */
-	nccl_net_ofi_threshold_scheduler scheduler;
+	/* Inflight data (bytes and requests) of each rail of this endpoint.
+	 * Plain integers: added when a data or eager send is posted, subtracted
+	 * when its completion (or error completion) is handled, and read by
+	 * data_scheduler. All of these run with ep_lock held (the completion
+	 * queues are per endpoint), so no atomics are needed. Declared before
+	 * the schedulers that point to it. */
+	nccl_ofi_inflight_counter inflight[MAX_NUM_RAILS] GUARDED_BY(ep_lock) = {};
+
+	/* Inflight-requests rail schedulers: one for control messages (spanning
+	 * the control rails) and one for data messages (including eager data).
+	 * The data scheduler reads `inflight'; the control scheduler is a plain
+	 * round robin over the control rails.  A schedule must be released to
+	 * the scheduler that created it.  Neither has a lock: every
+	 * get_schedule() and release_schedule() call runs with ep_lock held. */
+	nccl_net_ofi_inflight_requests_scheduler ctrl_scheduler;
+	nccl_net_ofi_inflight_requests_scheduler data_scheduler;
 
 protected:
 	/* Maximum RMA inject size supported by the control endpoint. */

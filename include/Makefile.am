@@ -29,6 +29,7 @@ noinst_HEADERS = \
 	nccl_ofi_freelist.h \
 	nccl_ofi_gdrcopy.h \
 	nccl_ofi_idpool.h \
+	nccl_ofi_inflight.h \
 	nccl_ofi_log.h \
 	nccl_ofi_math.h \
 	nccl_ofi_memcheck.h \

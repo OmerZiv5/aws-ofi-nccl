@@ -9,6 +9,7 @@
 #include <pthread.h>
 
 #include "nccl_ofi_freelist.h"
+#include "nccl_ofi_inflight.h"
 
 /*
  * @brief	Transfer information for a rail.
@@ -84,59 +85,72 @@ public:
 };
 
 /*
- * @brief 	The threshold scheduler
+ * @brief	The inflight-requests scheduler
  *
- * Messages smaller or equal to `ROUND_ROBIN_THRESHOLD' bytes are
- * assigned round-robin; larger messages are multiplexed.
+ * Reads the inflight requests and bytes of each rail from an array of
+ * nccl_ofi_inflight_counter, one entry per rail.  The array belongs to the
+ * endpoint that owns the scheduler; the RDMA code path maintains it.  The
+ * scheduler and all writers of the array are serialized by the same lock (see
+ * get_schedule()).
+ *
+ * The first rail of a message is chosen by:
+ *  1. fewest inflight requests,
+ *  2. fewest inflight bytes,
+ *  3. on a tie of 1 and 2, the first of the tied rails from the scheduler's
+ *     round-robin position.
+ * The round-robin position moves only when rule 3 decides (the best rail is
+ * tied with another) and never for a zero-byte message.  Without inflight
+ * data (plain round robin, see below) it moves for every message, zero-byte
+ * messages included.
+ *
+ * Messages up to `min_stripe_size' bytes go to one rail.  Larger messages are
+ * split into calc_num_stripes() stripes (128 B alignment, offsets in message
+ * order); the first stripe goes to the chosen rail and the others
+ * follow in rail order.
+ *
+ * Without a counter array (nullptr) the scheduler is a plain round robin that
+ * does not read any inflight data. The control messages of an endpoint use it
+ * that way: their rail does not depend on the load of the data rails, and the
+ * decision costs no counter reads.
  */
-class nccl_net_ofi_threshold_scheduler : public nccl_net_ofi_scheduler {
+class nccl_net_ofi_inflight_requests_scheduler : public nccl_net_ofi_scheduler {
 public:
 	/*
-	 * @brief	Construct threshold scheduler
+	 * @brief	Construct inflight-requests scheduler
 	 *
 	 * @param	num_rails
 	 *		Number of rails
+	 * @param	counters
+	 *		Inflight data of the `num_rails' rails, or nullptr for plain
+	 *		round robin. Must outlive the scheduler.
 	 */
-	nccl_net_ofi_threshold_scheduler(int num_rails);
+	nccl_net_ofi_inflight_requests_scheduler(int num_rails,
+						 const nccl_ofi_inflight_counter *counters);
 
 	/*
-	 * @brief	Create schedule for a message by multiplexing message or
-	 *		assigning the message round-robin depending on the message size
+	 * @brief	Create schedule for a message
 	 *
-	 *		The caller must ensure serialized access.
-	 * 
-	 * @param	size
-	 *		Size of the message in bytes
-	 * @param	num_rails
-	 *		Number of rails. This parameter must match the number of rails
-	 *		provided to the scheduler initialization routine.
+	 *		The caller must ensure serialized access, also with the
+	 *		writers of the counter array; the scheduler has no lock of
+	 *		its own.  In the RDMA protocol every get_schedule() and
+	 *		release_schedule() call, and every update of the
+	 *		endpoint's counters, runs with the endpoint's ep_lock held.
 	 *
 	 * @return	schedule, on success
 	 *		NULL, on others
 	 */
 	nccl_net_ofi_schedule_t *get_schedule(size_t size, int num_rails) override;
 
-	/* Round robin counter */
-	unsigned int rr_small_counter;
+	/* Round-robin position (rule 3 and the fallback) */
 	unsigned int rr_counter;
-	/* threshold for small messages */
-	size_t max_small_msg_size;
-	/* Minimum size of the message in bytes before message is
-	 * multiplexed */
+	/* Minimum size of the message in bytes before message is multiplexed */
 	size_t min_stripe_size;
 
-	/*
-	 * @brief	Calculate optimal number of stripes for the payload size
-	 *		based on the min_stripe_size
-	 *
-	 * @param	size
-	 *		The size of the message being transmitted
-	 * @param	num_rails
-	 *		The number of available rails for transmission
-	 *
-	 * @return	The adjusted number of stripes
-	 */
-	inline int get_num_stripes(size_t size, int num_rails);
+private:
+	/* First rail of a message split into `num_stripes' stripes */
+	int pick_rail(int num_rails, size_t size, int num_stripes);
+
+	const nccl_ofi_inflight_counter *counters;
 };
 
 #endif // End NCCL_OFI_SCHEDULER_H_
