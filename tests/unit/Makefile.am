@@ -21,6 +21,7 @@ noinst_PROGRAMS = \
 	msgbuff \
 	scheduler \
 	idpool \
+	inflight \
 	ep_addr_list \
 	mr \
 	topo \
@@ -61,6 +62,7 @@ assert_SOURCES = $(base_sources) assert.cpp
 dlist_SOURCES = $(base_sources) dlist.cpp
 environ_SOURCES = $(base_sources) environ.cpp
 idpool_SOURCES = $(base_sources) idpool.cpp
+inflight_SOURCES = $(base_sources) inflight.cpp
 freelist_SOURCES = $(base_sources) freelist.cpp
 msgbuff_SOURCES = $(base_sources) msgbuff.cpp
 scheduler_SOURCES = $(base_sources) scheduler.cpp

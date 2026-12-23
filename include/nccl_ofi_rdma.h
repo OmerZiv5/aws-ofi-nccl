@@ -19,6 +19,7 @@
 #include "nccl_ofi_ep_addr_list.h"
 #include "nccl_ofi_freelist.h"
 #include "nccl_ofi_idpool.h"
+#include "nccl_ofi_inflight.h"
 #include "nccl_ofi_log.h"
 #include "nccl_ofi_msgbuff.h"
 #include "nccl_ofi_dlist.h"
@@ -1831,6 +1832,14 @@ public:
 	 * nccl_ofi_connection_manager doesn't have a default constructor.
 	 */
 	nccl_ofi_connection_manager *cm = nullptr;
+
+	/* Inflight data (bytes and requests) of each rail of this endpoint.
+	 * Plain integers: added when a data or eager send is posted, subtracted
+	 * when its completion (or error completion) is handled, and read by
+	 * data_scheduler. All of these run with ep_lock held (the completion
+	 * queues are per endpoint), so no atomics are needed. Declared before
+	 * the schedulers that point to it. */
+	nccl_ofi_inflight_counter inflight[MAX_NUM_RAILS] GUARDED_BY(ep_lock) = {};
 
 	/* Message scheduler */
 	nccl_net_ofi_threshold_scheduler scheduler;
