@@ -93,15 +93,12 @@ public:
  * scheduler and all writers of the array are serialized by the same lock (see
  * get_schedule()).
  *
- * The first rail of a message is chosen by:
- *  1. fewest inflight requests,
- *  2. fewest inflight bytes,
- *  3. on a tie of 1 and 2, the first of the tied rails from the scheduler's
- *     round-robin position.
- * The round-robin position moves only when rule 3 decides (the best rail is
- * tied with another) and never for a zero-byte message.  Without inflight
- * data (plain round robin, see below) it moves for every message, zero-byte
- * messages included.
+ * The first rail of a message is the rail with the lowest cost, where
+ *	cost = inflight bytes + 16 KiB * inflight requests.
+ * On a tie of costs, the first of the tied rails from the scheduler's
+ * round-robin position wins.  The round-robin position advances by the
+ * number of stripes of the message on every pick, zero-byte messages
+ * included, so with equal costs the scheduler is a plain round robin.
  *
  * Messages up to `min_stripe_size' bytes go to one rail.  Larger messages are
  * split into calc_num_stripes() stripes (128 B alignment, offsets in message
@@ -141,14 +138,14 @@ public:
 	 */
 	nccl_net_ofi_schedule_t *get_schedule(size_t size, int num_rails) override;
 
-	/* Round-robin position (rule 3 and the fallback) */
+	/* Round-robin position (cost ties and the fallback) */
 	unsigned int rr_counter;
 	/* Minimum size of the message in bytes before message is multiplexed */
 	size_t min_stripe_size;
 
 private:
 	/* First rail of a message split into `num_stripes' stripes */
-	int pick_rail(int num_rails, size_t size, int num_stripes);
+	int pick_rail(int num_rails, int num_stripes);
 
 	const nccl_ofi_inflight_counter *counters;
 };

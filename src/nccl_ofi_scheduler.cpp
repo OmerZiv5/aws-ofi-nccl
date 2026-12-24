@@ -89,55 +89,48 @@ nccl_net_ofi_inflight_requests_scheduler::nccl_net_ofi_inflight_requests_schedul
 {
 }
 
+/* A request in flight counts as this many extra bytes on its rail */
+static constexpr uint64_t inflight_req_weight = 16 * 1024;
+
 /*
  * Pick the first rail of a message that is split into `num_stripes' stripes.
- * See the class comment for the rules.  The rails are scanned from the
- * round-robin position, so among tied rails the first one from it wins.
+ * See the class comment for the rule.  The rails are scanned from the
+ * round-robin position and only a strictly lower cost replaces the best rail,
+ * so among rails of equal cost the first one from the position wins.
+ *
+ * The cost is computed in uint64_t; it cannot overflow in practice (it would
+ * take about 2^64 inflight bytes on one rail).
  *
  * Hot path: the counters are read directly (no query call per rail) and the
  * rail index wraps with a compare instead of a modulo. rr_counter is always
  * below num_rails and num_stripes <= num_rails.
  */
-int nccl_net_ofi_inflight_requests_scheduler::pick_rail(int num_rails, size_t size, int num_stripes)
+int nccl_net_ofi_inflight_requests_scheduler::pick_rail(int num_rails, int num_stripes)
 {
 	/* Keep a stale position (a caller that changed num_rails) in range */
 	if (OFI_UNLIKELY(this->rr_counter >= static_cast<unsigned int>(num_rails))) {
 		this->rr_counter = 0;
 	}
 	int best = static_cast<int>(this->rr_counter);
-	bool tied = false;
 
 	if (this->counters != nullptr) {
 		const nccl_ofi_inflight_counter *c = this->counters;
-		uint64_t best_count = c[best].count;
-		uint64_t best_bytes = c[best].bytes;
+		uint64_t best_cost = c[best].bytes + inflight_req_weight * c[best].count;
 		int r = best;
 
 		for (int i = 1; i < num_rails; i++) {
 			if (++r == num_rails) {
 				r = 0;
 			}
-			const uint64_t count = c[r].count;
-			const uint64_t bytes = c[r].bytes;
-			if (count == best_count && bytes == best_bytes) {
-				tied = true;
-			} else if (count < best_count ||
-				   (count == best_count && bytes < best_bytes)) {
+			const uint64_t cost = c[r].bytes + inflight_req_weight * c[r].count;
+			if (cost < best_cost) {
 				best = r;
-				best_count = count;
-				best_bytes = bytes;
-				tied = false;
+				best_cost = cost;
 			}
-		}
-
-		/* The round-robin position moves only when the best rail is tied with
-		 * another one, never for a zero-byte message */
-		if (size == 0 || !tied) {
-			return best;
 		}
 	}
 
-	/* Plain round robin always moves on, zero-byte messages included */
+	/* On every pick, so the next tie starts at the rail that has waited longest */
 	int next = best + num_stripes;
 	if (next >= num_rails) {
 		next -= num_rails;
@@ -166,7 +159,7 @@ nccl_net_ofi_schedule_t *nccl_net_ofi_inflight_requests_scheduler::get_schedule(
 
 	const int num_stripes = calc_num_stripes(size, num_rails, this->min_stripe_size);
 	assert(num_stripes <= num_rails);
-	int rail_id = this->pick_rail(num_rails, size, num_stripes);
+	int rail_id = this->pick_rail(num_rails, num_stripes);
 
 	/* Stripe layout: calc_num_stripes() stripes, aligned to 128 B */
 	const size_t max_stripe_size =

@@ -57,32 +57,85 @@ static int first_rail(nccl_net_ofi_scheduler *s, size_t size)
 
 static int test_inflight_requests_scheduler()
 {
-	/* Rule 1: fewer inflight requests wins, even with more inflight bytes */
+	/* Cost = inflight bytes + 16 KiB per inflight request; the lowest cost wins */
+
+	/* Bytes win: 1 x 1 MiB (1 MiB + 16 KiB) loses to 10 x 1 KiB (10 KiB + 160 KiB) */
+	for (int a = 0; a < 2; a++) {
+		fake_reset();
+		nccl_net_ofi_inflight_requests_scheduler s(2, fake);
+		fake[a].count = 1;
+		fake[a].bytes = 1 << 20;
+		fake[1 - a].count = 10;
+		fake[1 - a].bytes = 10 * 1024;
+		for (int i = 0; i < 4; i++) {
+			CHECK(first_rail(&s, 16) == 1 - a);
+		}
+	}
+	NCCL_OFI_INFO(NCCL_INIT, "cost: 10 x 1 KiB beats 1 x 1 MiB");
+
+	/* Requests win: 4 x 64 B (256 B + 64 KiB) loses to 1 x 32 KiB (32 KiB + 16 KiB) */
+	for (int a = 0; a < 2; a++) {
+		fake_reset();
+		nccl_net_ofi_inflight_requests_scheduler s(2, fake);
+		fake[a].count = 4;
+		fake[a].bytes = 4 * 64;
+		fake[1 - a].count = 1;
+		fake[1 - a].bytes = 32 * 1024;
+		for (int i = 0; i < 4; i++) {
+			CHECK(first_rail(&s, 16) == 1 - a);
+		}
+	}
+	NCCL_OFI_INFO(NCCL_INIT, "cost: 1 x 32 KiB beats 4 x 64 B");
+
+	/* Equal costs from different (bytes, requests) splits: round robin over them */
 	{
 		fake_reset();
 		nccl_net_ofi_inflight_requests_scheduler s(2, fake);
-		fake[0].count = 1;
-		fake[0].bytes = 1 << 20;
-		fake[1].count = 2;
-		fake[1].bytes = 64;
-		CHECK(first_rail(&s, 16) == 0);
-		fake[1].count = 0;
-		CHECK(first_rail(&s, 16) == 1);
+		fake[0].bytes = 16 * 1024; /* 16 KiB, no request */
+		fake[1].count = 1;         /* no byte, one request */
+		for (int i = 0; i < 6; i++) {
+			CHECK(first_rail(&s, 16) == i % 2);
+		}
+
+		/* 4 rails: rails 0, 1 and 2 cost 32 KiB, rail 3 costs 48 KiB */
+		nccl_net_ofi_inflight_requests_scheduler s4(4, fake);
+		fake[0].bytes = 32 * 1024;
+		fake[0].count = 0;
+		fake[1].bytes = 16 * 1024;
+		fake[1].count = 1;
+		fake[2].bytes = 0;
+		fake[2].count = 2;
+		fake[3].bytes = 16 * 1024;
+		fake[3].count = 2;
+		for (int i = 0; i < 9; i++) {
+			CHECK(pick_n(&s4, 16, 4) == i % 3);
+		}
+		NCCL_OFI_INFO(NCCL_INIT, "cost: equal costs from different splits rotate");
 	}
 
-	/* Rule 2: equal requests, fewer inflight bytes wins */
+	/*
+	 * Equal sizes on 2 rails, sent in pairs that both complete before the next
+	 * pair: the picks follow round robin (0,1,0,1,...). Moving the position only
+	 * on ties gave 0,1,1,0,0,1,1,0.
+	 */
 	{
 		fake_reset();
 		nccl_net_ofi_inflight_requests_scheduler s(2, fake);
-		fake[0].count = fake[1].count = 3;
-		fake[0].bytes = 200;
-		fake[1].bytes = 100;
-		CHECK(first_rail(&s, 16) == 1);
-		fake[0].bytes = 50;
-		CHECK(first_rail(&s, 16) == 0);
+		const size_t size = 4096;
+		for (int i = 0; i < 8; i++) {
+			int rail = first_rail(&s, size);
+			CHECK(rail == i % 2);
+			nccl_ofi_inflight_add(&fake[rail], size);
+			if (i % 2) {
+				nccl_ofi_inflight_sub(&fake[0], size);
+				nccl_ofi_inflight_sub(&fake[1], size);
+			}
+		}
+		CHECK(fake[0].count == 0 && fake[1].count == 0);
+		NCCL_OFI_INFO(NCCL_INIT, "rr: equal-size pairs on 2 rails go 0,1,0,1,...");
 	}
 
-	/* Rule 3: a full tie rotates over all rails (2 and 4 rails) */
+	/* A full tie rotates over all rails (2 and 4 rails) */
 	for (int n = 2; n <= MAX_RAILS; n += 2) {
 		fake_reset();
 		nccl_net_ofi_inflight_requests_scheduler s(n, fake);
@@ -114,7 +167,7 @@ static int test_inflight_requests_scheduler()
 		CHECK(seen[0] == 4 && seen[2] == 4);
 	}
 
-	/* A zero-byte message follows the rules but leaves round robin unchanged */
+	/* A zero-byte message follows the rule and moves round robin like any other */
 	{
 		fake_reset();
 		nccl_net_ofi_inflight_requests_scheduler s(2, fake);
@@ -123,23 +176,24 @@ static int test_inflight_requests_scheduler()
 			CHECK(sch && sch->num_xfer_infos == 1 &&
 			      sch->rail_xfer_infos[0].msg_size == 0);
 			/* Full tie: the round-robin rail */
-			CHECK(sch->rail_xfer_infos[0].rail_id == 0);
+			CHECK(sch->rail_xfer_infos[0].rail_id == i % 2);
 			s.release_schedule(sch);
-			CHECK(s.rr_counter == 0);
+			CHECK(s.rr_counter == static_cast<unsigned int>((i + 1) % 2));
 		}
-		/* Fewer inflight requests still wins for a zero-byte message */
-		fake[0].count = 1;
-		CHECK(first_rail(&s, 0) == 1);
-		CHECK(s.rr_counter == 0);
+		/* The lower cost still wins for a zero-byte message, and the position moves */
+		fake[1].count = 1;
+		CHECK(first_rail(&s, 0) == 0);
+		CHECK(s.rr_counter == 1);
+		NCCL_OFI_INFO(NCCL_INIT, "rr: zero-byte messages move the position");
 	}
 
-	/* Large message: two aligned stripes, first on the rail with fewer requests */
+	/* Large message: two aligned stripes, first on the rail with the lower cost */
 	for (int loaded = 0; loaded < 2; loaded++) {
 		fake_reset();
 		nccl_net_ofi_inflight_requests_scheduler s(2, fake);
 		fake[loaded].count = 1;
 		fake[loaded].bytes = 16;
-		fake[1 - loaded].bytes = 4096; /* more bytes, but fewer requests */
+		fake[1 - loaded].bytes = 4096; /* 4 KiB < 16 B + 16 KiB */
 		size_t size = 1000001;
 		nccl_net_ofi_schedule_t *sch = s.get_schedule(size, 2);
 		CHECK(sch && sch->num_xfer_infos == 2);
@@ -353,7 +407,7 @@ static int test_inflight_requests_layout()
 		const int n = rails[r];
 
 		/* All counters zero: every rail is tied, so the pick is round robin. The
-		 * position moves by the number of stripes, except for 0 B and 1 rail. */
+		 * position moves by the number of stripes on every message, 0 B included. */
 		{
 			nccl_ofi_inflight_counter zero[LAYOUT_MAX_RAILS] = {};
 			nccl_net_ofi_inflight_requests_scheduler s(n, zero);
@@ -363,29 +417,28 @@ static int test_inflight_requests_layout()
 					size_t size = sizes[g][i];
 					int k = stripes[r][g];
 					CHECK(verify_layout(&s, size, n, k, rr) == 0);
-					if (size != 0 && n > 1) {
-						rr = (rr + k) % n;
-					}
+					rr = (rr + k) % n;
 					CHECK(s.rr_counter == static_cast<unsigned int>(rr));
 				}
 			}
 		}
 
-		/* One rail with fewer requests than all others: it takes stripe 0 and
-		 * the position does not move */
+		/* One rail with a lower cost than all others: it takes stripe 0 and the
+		 * position moves on from it by the number of stripes */
 		for (int free_rail = 0; free_rail < n; free_rail++) {
 			nccl_ofi_inflight_counter load[LAYOUT_MAX_RAILS] = {};
 			for (int i = 0; i < n; i++) {
 				load[i].count = (i == free_rail) ? 0 : 1;
-				load[i].bytes = (i == free_rail) ? 1 << 20 : 64;
+				load[i].bytes = 64;
 			}
 			nccl_net_ofi_inflight_requests_scheduler s(n, load);
 			for (int g = 0; g < LAYOUT_NUM_GROUPS; g++) {
 				for (int i = 0; i < LAYOUT_SIZES_PER_GROUP; i++) {
 					size_t size = sizes[g][i];
-					CHECK(verify_layout(&s, size, n, stripes[r][g],
-							    free_rail) == 0);
-					CHECK(s.rr_counter == 0);
+					int k = stripes[r][g];
+					CHECK(verify_layout(&s, size, n, k, free_rail) == 0);
+					CHECK(s.rr_counter ==
+					      static_cast<unsigned int>((free_rail + k) % n));
 				}
 			}
 		}
